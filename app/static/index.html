@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>병원 기록</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#161616" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="병원 기록">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <h1>우리 아이 병원 기록</h1>
+  <button id="btnSymptoms" class="ghost small" type="button">증상 관리</button>
+</header>
+
+<main>
+  <section id="payments" hidden>
+    <h2>확인이 필요한 결제 <span id="payCount" class="badge"></span></h2>
+    <div id="payList"></div>
+  </section>
+
+  <section id="ongoing"></section>
+  <button id="btnNewEpisode" class="secondary wide" type="button">+ 새로 아프기 시작</button>
+
+  <section>
+    <div class="sec-head">
+      <h2>요약</h2>
+      <select id="period" aria-label="기간">
+        <option value="year">올해</option>
+        <option value="12m">최근 12개월</option>
+        <option value="all">전체</option>
+      </select>
+    </div>
+    <div id="kpis" class="grid"></div>
+    <h3>증상별 · 한 번 아플 때 평균 병원 방문</h3>
+    <div id="bySymptom" class="grid"></div>
+  </section>
+
+  <section>
+    <h2>아픈 기간 기록</h2>
+    <p class="hint">막대는 첫 증상부터 회복까지, 점 하나가 병원 방문 1번이에요. 누르면 자세히 볼 수 있어요.</p>
+    <div class="legend"><span><i class="dot-s"></i>외래</span><span><i class="dot-s er"></i>응급실·입원</span></div>
+    <div id="timeline"></div>
+  </section>
+
+  <p class="foot"><a href="/api/export.csv">CSV로 내보내기</a></p>
+</main>
+
+<!-- 새 아픔 / 아픔 수정 -->
+<dialog id="dlgEpisode">
+  <form id="fEpisode" novalidate>
+    <h2 id="epTitle">새로 아프기 시작</h2>
+    <p id="epSub" class="sub" hidden></p>
+    <label>증상 (여러 개 고를 수 있어요)</label>
+    <div id="epChips" class="chips"></div>
+    <div class="inline">
+      <input id="newSym" maxlength="20" placeholder="새 증상 추가 (예: 눈곱)" aria-label="새 증상 이름">
+      <button type="button" id="btnAddSym" class="secondary">추가</button>
+    </div>
+    <div id="epDates">
+      <label for="epStart">첫 증상 날짜</label>
+      <input type="date" id="epStart">
+      <label for="epEnd">회복일 <span class="muted">(아직 아프면 비워 두세요)</span></label>
+      <input type="date" id="epEnd">
+      <label for="epNote">메모</label>
+      <input id="epNote" maxlength="500" placeholder="밤에 38.5도까지 오름">
+    </div>
+    <p class="err" id="epErr" role="alert"></p>
+    <div class="actions">
+      <button type="button" class="secondary" data-close>취소</button>
+      <button type="submit" class="primary">저장</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 병원 방문 추가 / 수정 -->
+<dialog id="dlgVisit">
+  <form id="fVisit" novalidate>
+    <h2 id="vTitle">병원 다녀왔어요</h2>
+    <label for="vEpisode">어떤 아픔 때문에?</label>
+    <select id="vEpisode"></select>
+    <label for="vDate">날짜</label>
+    <input type="date" id="vDate">
+    <label for="vHospital">병원</label>
+    <input id="vHospital" list="hospitalList" maxlength="50" placeholder="튼튼소아과" autocomplete="off">
+    <datalist id="hospitalList"></datalist>
+    <label>구분</label>
+    <div class="seg" id="vKind" role="radiogroup">
+      <label><input type="radio" name="kind" value="외래" checked><span>외래</span></label>
+      <label><input type="radio" name="kind" value="응급실"><span>응급실</span></label>
+      <label><input type="radio" name="kind" value="입원"><span>입원</span></label>
+    </div>
+    <label for="vDiag">진단 <span class="muted">(선택)</span></label>
+    <input id="vDiag" maxlength="100" placeholder="급성 기관지염">
+    <details id="vMore">
+      <summary>비용·메모 더 적기</summary>
+      <label for="vCost">본인부담금 (원)</label>
+      <input id="vCost" inputmode="numeric" placeholder="3500">
+      <label for="vNote">메모</label>
+      <input id="vNote" maxlength="500" placeholder="해열제, 항생제 3일분">
+    </details>
+    <p class="err" id="vErr" role="alert"></p>
+    <div class="actions">
+      <button type="button" class="secondary" data-close>취소</button>
+      <button type="submit" class="primary">저장</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 다 나았어요 -->
+<dialog id="dlgRecover">
+  <form id="fRecover" novalidate>
+    <h2>다 나았어요</h2>
+    <p id="rSub" class="sub"></p>
+    <label for="rDate">언제 나았나요?</label>
+    <input type="date" id="rDate">
+    <p class="err" id="rErr" role="alert"></p>
+    <div class="actions">
+      <button type="button" class="secondary" data-close>취소</button>
+      <button type="submit" class="primary">저장</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 아픔 상세 -->
+<dialog id="dlgDetail">
+  <div class="dlg-body">
+    <h2 id="dTitle"></h2>
+    <p id="dSub" class="sub"></p>
+    <div id="dVisits"></div>
+    <div class="actions wrap">
+      <button type="button" id="dAddVisit" class="primary">병원 방문 추가</button>
+      <button type="button" id="dRecover" class="secondary">다 나았어요</button>
+      <button type="button" id="dEdit" class="secondary">수정</button>
+      <button type="button" id="dDelete" class="danger">삭제</button>
+      <button type="button" class="secondary" data-close>닫기</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 증상 관리 -->
+<dialog id="dlgSymptoms">
+  <div class="dlg-body">
+    <h2>증상 관리</h2>
+    <p class="sub">숨긴 증상은 새 기록에서만 안 보이고, 예전 기록에는 그대로 남아요.</p>
+    <div id="symList"></div>
+    <div class="inline">
+      <input id="symNew" maxlength="20" placeholder="새 증상 이름" aria-label="새 증상 이름">
+      <button type="button" id="symAdd" class="secondary">추가</button>
+    </div>
+    <p class="err" id="symErr" role="alert"></p>
+    <div class="actions"><button type="button" class="secondary" data-close>닫기</button></div>
+  </div>
+</dialog>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>
