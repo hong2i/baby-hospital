@@ -1,0 +1,16 @@
+# Hivelane 이 git 을 시작하며 만든 기본 목록
+node_modules/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+dist/
+build/
+.next/
+coverage/
+.venv/
+__pycache__/
+*.pyc
+.idea/
+.vscode/
