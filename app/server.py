@@ -5,17 +5,20 @@
 - Python 3.10+ 표준 라이브러리만 사용 (pip 설치 불필요 → python:3.12-slim 이미지 그대로 실행)
 - 저장소: SQLite (WAL), DATA_DIR/babycare.db
 - 자동 백업: 6시간마다 DATA_DIR/backups/babycare-YYYY-MM-DD.db (하루 1개 유지, BACKUP_KEEP_DAYS일 보관)
-- 선택적 인증: APP_PASSWORD 설정 시 HTTP Basic 인증 (사용자명 APP_USER, 기본 family)
+- 선택적 인증: APP_PASSWORD 설정 시 로그인 페이지(/login) + 세션 쿠키 (사용자명 APP_USER, 기본 family).
+  curl 용으로 Authorization: Basic 도 받지만 브라우저 인증 창(WWW-Authenticate)은 절대 보내지 않는다
 """
 import base64
 import csv
 import hashlib
 import hmac
+import html
 import io
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -27,7 +30,7 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "./data")).resolve()
 PORT = int(os.environ.get("PORT", "8000"))
@@ -36,6 +39,7 @@ APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
 BACKUP_KEEP_DAYS = int(os.environ.get("BACKUP_KEEP_DAYS", "30"))
 BACKUP_INTERVAL_SEC = int(os.environ.get("BACKUP_INTERVAL_SEC", str(6 * 3600)))
 INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
+SESSION_DAYS = int(os.environ.get("SESSION_DAYS", "180"))
 # 컨테이너에 tzdata가 없어도 한국 날짜가 맞도록 고정 오프셋 사용 (한국은 서머타임 없음)
 LOCAL_TZ = timezone(timedelta(hours=float(os.environ.get("TZ_OFFSET_HOURS", "9"))))
 
@@ -60,7 +64,14 @@ PHOTO_SEM_WAIT = 5
 _tl = threading.local()  # 요청 스레드별: 커밋 뒤 지울 파일 / 실패 시 지울 파일
 PHOTO_GET_RX = re.compile(r"^/api/photos/(\d+)$")
 PHOTO_NAME_RX = re.compile(r"^[0-9a-f]{32}\.(jpg|png|webp)$")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+COOKIE = "bh_session"
+SESSION_RENEW_SEC = 86400  # 만료 연장·쿠키 재발급은 하루에 한 번만 (요청마다 DB 쓰기 방지)
+LOGIN_MAX_FAILS = 5
+LOGIN_LOCK_SEC = 300
+_fails = {}  # ip -> [실패 횟수, 잠금 해제 시각]. 메모리만 (재시작하면 초기화)
+_fails_lock = threading.Lock()
+OPEN_STATIC = ("/app.css", "/icon.svg", "/manifest.webmanifest")  # 로그인 화면이 쓰는 것 (비밀 없음)
 DEFAULT_SETTINGS = {"warn_days": 5, "warn_visits": 3}
 WARN_MESSAGE = "기록상 호전이 없어요. 담당 의사와 상의하거나 다른 병원·다른 방안을 고려해 보세요"
 NO_RECORD_MESSAGE = "증상 변화를 기록해 주세요"
@@ -216,11 +227,24 @@ MIGRATE_V1 = [
 ]
 
 
+# 로그인 세션: 토큰 원문은 저장하지 않고 sha256 만 저장 (시각은 epoch 초)
+MIGRATE_V2 = [
+    """CREATE TABLE sessions (
+        token_hash TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        last_seen INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL)""",
+]
+MIGRATIONS = [MIGRATE_V1, MIGRATE_V2]  # MIGRATIONS[n] 이 user_version n -> n+1
+
+
 def migrate(conn) -> None:
     """PRAGMA user_version 기반 마이그레이션. conn 은 isolation_level=None(자동 커밋) 이어야 한다."""
-    if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+    cur = conn.execute("PRAGMA user_version").fetchone()[0]
+    if cur >= SCHEMA_VERSION:
         return
-    conn.executescript(SCHEMA)  # IF NOT EXISTS: v0 테이블 보장 (옛 DB 에서는 변화 없음)
+    if cur == 0:
+        conn.executescript(SCHEMA)  # IF NOT EXISTS: v0 테이블 보장 (옛 DB 에서는 변화 없음)
     backup_path = None
     if any(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("episodes", "visits", "payments")):
         bdir = DATA_DIR / "backups"
@@ -234,8 +258,9 @@ def migrate(conn) -> None:
     try:
         conn.execute("BEGIN")
         try:
-            for stmt in MIGRATE_V1:
-                conn.execute(stmt)
+            for stmts in MIGRATIONS[cur:]:
+                for stmt in stmts:
+                    conn.execute(stmt)
             bad = conn.execute("PRAGMA foreign_key_check").fetchall()
             if bad:
                 for r in bad:
@@ -1159,6 +1184,39 @@ ROUTES = [
 
 
 # ---------------------------------------------------------------- HTTP
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+LOGIN_HTML = """<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>로그인 - 병원 기록</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main>
+  <form class="login card" method="post" action="/login">
+    <h1>우리 아이 병원 기록</h1>
+    {msg}
+    <input type="hidden" name="next" value="{nxt}">
+    <label for="u">사용자 이름</label>
+    <input id="u" name="username" value="{user}" autocomplete="username" autocapitalize="none" autocorrect="off" required>
+    <label for="p">비밀번호</label>
+    <input id="p" name="password" type="password" autocomplete="current-password" required>
+    <div class="actions"><button type="submit" class="primary wide">로그인</button></div>
+  </form>
+</main>
+</body>
+</html>
+"""
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "babycare/1.0"
     sys_version = ""
@@ -1180,6 +1238,8 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (extra or {}).items():
             if k != "Cache-Control":
                 self.send_header(k, v)
+        if getattr(self, "_set_cookie", None) and "Set-Cookie" not in (extra or {}):
+            self.send_header("Set-Cookie", self._set_cookie)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -1188,19 +1248,132 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
                    "application/json; charset=utf-8")
 
-    def _authorized(self) -> bool:
-        if not APP_PASSWORD:
-            return True
-        h = self.headers.get("Authorization", "")
-        if not h.startswith("Basic "):
-            return False
-        try:
-            user, _, pw = base64.b64decode(h[6:], validate=True).decode("utf-8").partition(":")
-        except Exception:
-            return False
+    # ---- 인증: 세션 쿠키 (브라우저) 또는 Basic 헤더 (curl). WWW-Authenticate 는 절대 보내지 않는다
+    def _ip(self):
+        return self.client_address[0]  # 프록시 없이 직접 접속하므로 X-Forwarded-For 는 믿지 않는다
+
+    def _locked(self) -> bool:
+        with _fails_lock:
+            f = _fails.get(self._ip())
+            return bool(f and f[1] > time.time())
+
+    def _fail(self):
+        with _fails_lock:
+            f = _fails.setdefault(self._ip(), [0, 0])
+            if f[1] and f[1] <= time.time():
+                f[0], f[1] = 0, 0
+            f[0] += 1
+            if f[0] >= LOGIN_MAX_FAILS:
+                f[0], f[1] = 0, time.time() + LOGIN_LOCK_SEC
+
+    def _check_password(self, user, pw) -> bool:
         ok_user = hmac.compare_digest(user.encode(), APP_USER.encode())
         ok_pw = hmac.compare_digest(pw.encode(), APP_PASSWORD.encode())
         return ok_user and ok_pw
+
+    def _cookie_token(self):
+        for part in self.headers.get("Cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == COOKIE:
+                return v
+        return ""
+
+    def _cookie_header(self, token, max_age):
+        return f"{COOKIE}={token}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Lax"
+
+    def _authorized(self) -> bool:
+        if not APP_PASSWORD:
+            return True
+        token = self._cookie_token()
+        if token:
+            h = _hash(token)
+            now = int(time.time())
+            with closing(connect()) as conn:
+                row = conn.execute("SELECT last_seen FROM sessions WHERE token_hash = ? AND expires_at > ?",
+                                   (h, now)).fetchone()
+                if row:
+                    if now - row["last_seen"] >= SESSION_RENEW_SEC:  # 슬라이딩 연장
+                        conn.execute("UPDATE sessions SET last_seen = ?, expires_at = ? WHERE token_hash = ?",
+                                     (now, now + SESSION_DAYS * 86400, h))
+                        conn.commit()
+                        self._set_cookie = self._cookie_header(token, SESSION_DAYS * 86400)
+                    return True
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Basic "):
+            if self._locked():
+                return False
+            try:
+                user, _, pw = base64.b64decode(auth[6:], validate=True).decode("utf-8").partition(":")
+            except Exception:
+                self._fail()
+                return False
+            if self._check_password(user, pw):
+                return True
+            self._fail()
+        return False
+
+    def _redirect(self, status, location, extra=None):
+        self._send(status, b"", "text/plain", {"Location": location, **(extra or {})})
+
+    @staticmethod
+    def _safe_next(n) -> str:
+        if (isinstance(n, str) and n.startswith("/") and not n.startswith("//")
+                and "\\" not in n and all(ord(c) >= 32 and ord(c) != 127 for c in n)):
+            return n
+        return "/"
+
+    def _login_page(self, status, nxt, msg=""):
+        body = LOGIN_HTML.format(
+            user=html.escape(APP_USER, quote=True), nxt=html.escape(nxt, quote=True),
+            msg=f'<p class="err" role="alert">{html.escape(msg)}</p>' if msg else "")
+        self._send(status, body.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _login(self):
+        qnext = self._safe_next(parse_qs(urlparse(self.path).query).get("next", ["/"])[0])
+        if not APP_PASSWORD:
+            return self._redirect(302 if self.command == "GET" else 303, "/")
+        if self.command in ("GET", "HEAD"):
+            if self._authorized():
+                return self._redirect(302, qnext)
+            return self._login_page(200, qnext)
+        if self.command != "POST":
+            return self._json(405, {"error": "허용되지 않는 요청이에요"})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = -1
+        if not 0 <= length <= MAX_BODY:
+            return self._login_page(400, qnext, "요청이 올바르지 않아요")
+        form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8", "replace")).items()}
+        nxt = self._safe_next(form.get("next", "/"))
+        if self._locked():
+            return self._login_page(429, nxt, "로그인 시도가 너무 많아요. 5분 뒤에 다시 해 주세요")
+        if not self._check_password(form.get("username", ""), form.get("password", "")):
+            self._fail()
+            if self._locked():
+                return self._login_page(429, nxt, "로그인 시도가 너무 많아요. 5분 뒤에 다시 해 주세요")
+            return self._login_page(401, nxt, "사용자 이름 또는 비밀번호가 맞지 않아요")
+        with _fails_lock:
+            _fails.pop(self._ip(), None)
+        token = secrets.token_urlsafe(32)
+        now = int(time.time())
+        with closing(connect()) as conn:
+            conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+            conn.execute("INSERT INTO sessions(token_hash, created_at, last_seen, expires_at) VALUES (?, ?, ?, ?)",
+                         (_hash(token), now, now, now + SESSION_DAYS * 86400))
+            conn.commit()
+        self._redirect(303, quote(nxt, safe="/?=&%#:@!$'()*+,;~-._"),
+                       {"Set-Cookie": self._cookie_header(token, SESSION_DAYS * 86400)})
+
+    def _logout(self):
+        if self.command != "POST":
+            return self._json(405, {"error": "허용되지 않는 요청이에요"})
+        token = self._cookie_token()
+        if token:
+            with closing(connect()) as conn:
+                conn.execute("DELETE FROM sessions WHERE token_hash = ?", (_hash(token),))
+                conn.commit()
+        self._redirect(303, "/login", {"Set-Cookie": self._cookie_header("", 0)})
 
     def _read_json(self):
         ctype = self.headers.get("Content-Type", "")
@@ -1253,6 +1426,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", mime)
                 self.send_header("Content-Length", str(size))
                 self.send_header("Cache-Control", "private, max-age=86400")
+                if getattr(self, "_set_cookie", None):
+                    self.send_header("Set-Cookie", self._set_cookie)
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "DENY")
                 self.send_header("Referrer-Policy", "no-referrer")
@@ -1285,9 +1460,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(401, {"error": "토큰이 올바르지 않아요"})
             return self._api(path)
 
-        if not self._authorized():
-            return self._send(401, "로그인이 필요해요".encode(), "text/plain; charset=utf-8",
-                              {"WWW-Authenticate": 'Basic realm="babycare", charset="UTF-8"'})
+        if path == "/login":
+            return self._login()
+        if path == "/logout":
+            return self._logout()
+
+        if not (path in OPEN_STATIC and self.command in ("GET", "HEAD")) and not self._authorized():
+            if self.command in ("GET", "HEAD") and not path.startswith("/api/") \
+                    and "text/html" in self.headers.get("Accept", "") \
+                    and self.headers.get("X-Requested-With") is None:
+                return self._redirect(302, "/login?next=" + quote(self.path, safe="")
+                                      if path != "/" else "/login")
+            if self._locked():
+                return self._json(429, {"error": "로그인 시도가 너무 많아요. 5분 뒤에 다시 해 주세요"})
+            return self._json(401, {"error": "로그인이 필요해요"})
 
         if path.startswith("/api/"):
             return self._api(path)

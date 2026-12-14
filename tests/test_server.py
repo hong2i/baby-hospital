@@ -163,6 +163,181 @@ class MigrationTest(Base):
         self.assertFalse((server.DATA_DIR / "backups").exists())
 
 
+class LoginTest(ApiBase):
+    def setUp(self):
+        super().setUp()
+        server._fails.clear()
+
+    def login(self, pw="pw", user="family", nxt=None):
+        f = {"username": user, "password": pw}
+        if nxt is not None:
+            f["next"] = nxt
+        from urllib.parse import urlencode
+        return self.raw("POST", "/login", urlencode(f).encode(),
+                        {"Content-Type": "application/x-www-form-urlencoded"}, auth=False)
+
+    def session(self):
+        st, r, _ = self.login()
+        self.assertEqual(st, 303)
+        return r.getheader("Set-Cookie").split(";")[0]
+
+    def test_login_success_cookie_attrs(self):
+        st, r, _ = self.login()
+        self.assertEqual((st, r.getheader("Location")), (303, "/"))
+        c = r.getheader("Set-Cookie")
+        self.assertIn("HttpOnly", c)
+        self.assertIn("SameSite=Lax", c)
+        self.assertIn("Path=/", c)
+        self.assertIn(f"Max-Age={server.SESSION_DAYS * 86400}", c)
+        self.assertNotIn("Secure", c)
+        token = c.split(";")[0].split("=", 1)[1]
+        with self.db() as d:  # 원문이 아닌 해시만 저장
+            self.assertEqual(d.execute("SELECT token_hash FROM sessions").fetchone()[0], server._hash(token))
+
+    def test_login_page_and_next(self):
+        st, r, body = self.raw("GET", "/login?next=/x", auth=False)
+        self.assertEqual(st, 200)
+        self.assertIn(b'name="username"', body)
+        self.assertIn(b'autocomplete="current-password"', body)
+        self.assertEqual(self.login(nxt="/a?b=1")[1].getheader("Location"), "/a?b=1")
+        for bad in ("//evil.com", "http://evil.com", "/\\evil", "x"):
+            self.assertEqual(self.login(nxt=bad)[1].getheader("Location"), "/")
+
+    def test_login_fail(self):
+        st, r, body = self.login("wrong")
+        self.assertEqual(st, 401)
+        self.assertIsNone(r.getheader("Set-Cookie"))
+        self.assertIn("맞지 않아요".encode(), body)
+        self.assertEqual(self.login(user="other")[0], 401)
+
+    def test_cookie_access_api_and_photo(self):
+        ck = self.session()
+        h = {"Cookie": ck}
+        self.assertEqual(self.raw("GET", "/api/state", headers=h, auth=False)[0], 200)
+        self.assertEqual(self.raw("GET", "/", headers=h, auth=False)[0], 200)
+        with self.db() as d:
+            d.execute("INSERT INTO episodes(child_id, started_on) VALUES (1, '2026-01-01')")
+            d.execute("INSERT INTO visits(episode_id, visited_on, hospital) VALUES (1, '2026-01-01', 'h')")
+            d.execute("INSERT INTO photos(visit_id, filename, mime, size) VALUES (1, ?, 'image/jpeg', 4)", ("a" * 32 + ".jpg",))
+            d.commit()
+        server.PHOTO_DIR.mkdir(exist_ok=True)
+        (server.PHOTO_DIR / ("a" * 32 + ".jpg")).write_bytes(JPEG)
+        self.assertEqual(self.raw("GET", "/api/photos/1", headers=h, auth=False)[0], 200)
+        self.assertEqual(self.raw("GET", "/api/photos/1", auth=False)[0], 401)
+
+    def test_unauthenticated(self):
+        st, r, body = self.raw("GET", "/api/state", auth=False)
+        self.assertEqual(st, 401)
+        self.assertEqual(json.loads(body)["error"], "로그인이 필요해요")
+        st, r, _ = self.raw("GET", "/", headers={"Accept": "text/html"}, auth=False)
+        self.assertEqual((st, r.getheader("Location")), (302, "/login"))
+        st, r, _ = self.raw("GET", "/x?a=1", headers={"Accept": "text/html"}, auth=False)
+        self.assertEqual(r.getheader("Location"), "/login?next=%2Fx%3Fa%3D1")
+        self.assertEqual(self.raw("GET", "/", headers={"Accept": "*/*"}, auth=False)[0], 401)
+        self.assertEqual(self.raw("GET", "/app.css", auth=False)[0], 200)
+        self.assertEqual(self.raw("GET", "/icon.svg", auth=False)[0], 200)
+        self.assertEqual(self.raw("GET", "/manifest.webmanifest", auth=False)[0], 200)
+
+    def test_never_www_authenticate(self):
+        ck = {"Cookie": self.session()}
+        for method, path, hdr, auth in (
+                ("GET", "/api/state", {}, False), ("GET", "/", {"Accept": "text/html"}, False),
+                ("GET", "/api/state", {"Authorization": "Basic Zm9vOmJhcg=="}, False),
+                ("GET", "/api/state", {"Authorization": "Bearer x"}, False),
+                ("POST", "/api/ingest/payment", {}, False), ("GET", "/login", {}, False),
+                ("GET", "/api/state", ck, False), ("GET", "/healthz", {}, False)):
+            r = self.raw(method, path, b"{}" if method == "POST" else None, hdr, auth=auth)[1]
+            self.assertIsNone(r.getheader("WWW-Authenticate"), path)
+        self.login("bad")
+        self.assertIsNone(self.raw("GET", "/api/state", auth=False)[1].getheader("WWW-Authenticate"))
+
+    def test_basic_and_ingest_still_work(self):
+        self.assertEqual(self.raw("GET", "/api/state")[0], 200)
+        st, _, _ = self.raw("POST", "/api/ingest/payment", json.dumps({"text": "x"}).encode(),
+                            {"Content-Type": "application/json", "Authorization": "Bearer tok"}, auth=False)
+        self.assertNotEqual(st, 401)
+        self.assertEqual(self.raw("POST", "/api/ingest/payment", b"{}", {"Content-Type": "application/json",
+                                  "Authorization": "Bearer bad"}, auth=False)[0], 401)
+
+    def test_lockout(self):
+        for _ in range(4):
+            self.assertEqual(self.login("bad")[0], 401)
+        self.assertEqual(self.login("bad")[0], 429)
+        st, _, body = self.login("pw")  # 맞는 비밀번호도 잠금 중에는 거부
+        self.assertEqual(st, 429)
+        self.assertIn("5분".encode(), body)
+        bad = {"Authorization": "Basic " + base64.b64encode(b"family:pw").decode()}
+        self.assertEqual(self.raw("GET", "/api/state", headers=bad, auth=False)[0], 429)
+        server._fails.clear()
+        self.assertEqual(self.login("pw")[0], 303)
+
+    def test_basic_failures_lock(self):
+        bad = {"Authorization": "Basic " + base64.b64encode(b"family:no").decode()}
+        for _ in range(5):
+            self.assertEqual(self.raw("GET", "/api/state", headers=bad, auth=False)[0] in (401, 429), True)
+        self.assertEqual(self.login("pw")[0], 429)
+
+    def test_logout(self):
+        ck = self.session()
+        h = {"Cookie": ck}
+        st, r, _ = self.raw("POST", "/logout", headers=h, auth=False)
+        self.assertEqual((st, r.getheader("Location")), (303, "/login"))
+        self.assertIn("Max-Age=0", r.getheader("Set-Cookie"))
+        self.assertEqual(self.raw("GET", "/api/state", headers=h, auth=False)[0], 401)
+        with self.db() as d:
+            self.assertEqual(d.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0)
+
+    def test_session_survives_restart_and_expiry(self):
+        ck = self.session()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        server.init_db()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.httpd.daemon_threads = True
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.port = self.httpd.server_address[1]
+        self.assertEqual(self.raw("GET", "/api/state", headers={"Cookie": ck}, auth=False)[0], 200)
+        with self.db() as d:
+            d.execute("UPDATE sessions SET expires_at = 1")
+            d.commit()
+        self.assertEqual(self.raw("GET", "/api/state", headers={"Cookie": ck}, auth=False)[0], 401)
+
+    def test_sliding_renewal_once_a_day(self):
+        ck = self.session()
+        h = {"Cookie": ck}
+        self.assertIsNone(self.raw("GET", "/api/state", headers=h, auth=False)[1].getheader("Set-Cookie"))
+        with self.db() as d:
+            d.execute("UPDATE sessions SET last_seen = last_seen - 90000")
+            d.commit()
+        r = self.raw("GET", "/api/state", headers=h, auth=False)[1]
+        self.assertIn("Max-Age=", r.getheader("Set-Cookie"))
+        self.assertIsNone(self.raw("GET", "/api/state", headers=h, auth=False)[1].getheader("Set-Cookie"))
+
+    def test_v1_db_upgrades_with_backup(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        with self.db() as d:
+            d.execute("DROP TABLE sessions")
+            d.execute("PRAGMA user_version = 1")
+            d.execute("INSERT INTO episodes(child_id, started_on) VALUES (1, '2026-01-01')")
+            d.commit()
+        server.init_db()
+        with self.db() as d:
+            self.assertEqual(d.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0)
+            self.assertEqual(d.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(len(list((server.DATA_DIR / "backups").glob("babycare-premigrate-*.db"))), 1)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)  # tearDown 용
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def test_no_password_is_open(self):
+        server.APP_PASSWORD = ""
+        self.assertEqual(self.raw("GET", "/api/state", auth=False)[0], 200)
+        st, r, _ = self.raw("GET", "/login", auth=False)
+        self.assertEqual((st, r.getheader("Location")), (302, "/"))
+        self.assertEqual(self.raw("POST", "/login", b"", {"Content-Type": "application/x-www-form-urlencoded"},
+                                  auth=False)[0], 303)
+
+
 class PureLogicTest(unittest.TestCase):
     T = server.today()
 

@@ -54,6 +54,7 @@ async function api(method, url, body) {
   let res;
   try { res = await fetch(url, opt); }
   catch { throw new Error("서버에 연결할 수 없어요. NAS와 네트워크를 확인하세요"); }
+  if (res.status === 401) { location.href = "/login"; throw new Error("로그인이 필요해요"); }
   let data = null;
   try { data = await res.json(); } catch { /* 본문 없음 */ }
   if (!res.ok) throw new Error((data && data.error) || `요청 실패 (${res.status})`);
@@ -484,6 +485,7 @@ async function uploadPhoto(vid, blob) {
   let res;
   try { res = await fetch(`/api/visits/${vid}/photos`, { method: "POST", headers: { "Content-Type": "image/jpeg" }, body: blob }); }
   catch { throw new Error("서버에 연결할 수 없어요"); }
+  if (res.status === 401) { location.href = "/login"; throw new Error("로그인이 필요해요"); }
   if (!res.ok) {
     let m = null;
     try { m = (await res.json()).error; } catch { /* 본문 없음 */ }
@@ -817,6 +819,10 @@ function drawSettings() {
   $("#setDays").value = S.settings.warn_days;
   $("#setVisits").value = S.settings.warn_visits;
 }
+$("#btnLogout").addEventListener("click", () => {
+  const f = el("form", { method: "post", action: "/logout" });
+  document.body.append(f); f.submit();
+});
 $("#btnSettings").addEventListener("click", () => { $("#setErr").textContent = ""; drawSettings(); $("#dlgSettings").showModal(); });
 $("#btnAddChild").addEventListener("click", async () => {
   const name = $("#newChildName").value.trim();

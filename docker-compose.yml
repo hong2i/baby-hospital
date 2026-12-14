@@ -12,6 +12,7 @@ services:
       - APP_USER=${APP_USER:-family}
       - APP_PASSWORD=${APP_PASSWORD:-}
       - INGEST_TOKEN=${INGEST_TOKEN:-}
+      - SESSION_DAYS=${SESSION_DAYS:-180}
       - BACKUP_KEEP_DAYS=${BACKUP_KEEP_DAYS:-30}
       - TZ_OFFSET_HOURS=9
     volumes:
