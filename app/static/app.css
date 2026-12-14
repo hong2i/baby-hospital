@@ -86,3 +86,45 @@ dialog form,dialog .dlg-body{padding:18px 18px calc(18px + env(safe-area-inset-b
 #toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#222;color:#fff;padding:10px 16px;border-radius:10px;font-size:14px;opacity:0;pointer-events:none;transition:opacity .2s;max-width:90vw;z-index:50}
 #toast.show{opacity:1}
 #toast.bad{background:var(--danger)}
+
+/* ---- 다자녀 / 호전 안내 / 처방 / 사진 ---- */
+.top-btns{display:flex;gap:2px;flex-shrink:0}
+h1{min-width:0}
+@media (max-width:400px){h1{font-size:17px}.top{padding-left:12px;padding-right:12px}}
+.child-bar{margin:4px 0 6px}
+.cdot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:baseline;flex:none}
+.ctag{display:inline-flex;align-items:center;font-size:13px;font-weight:600;margin-right:6px}
+.ctag.small{color:var(--sub);font-weight:500}
+.chip{display:inline-flex;align-items:center}
+.warn-box{margin:10px 0}
+.warn-item{display:block;width:100%;text-align:left;background:var(--warn-bg);color:var(--warn);border:1px solid var(--warn);border-radius:var(--r);padding:10px 12px;margin-bottom:8px;font-size:14px;line-height:1.45}
+.warn-line{font-size:13px;color:var(--warn);background:var(--warn-bg);border-radius:var(--r);padding:8px 10px;margin:0 0 10px}
+.flow{font-size:14px;margin:0 0 8px;font-weight:600}
+.v-item{grid-template-columns:52px minmax(0,1fr)}
+.v-item .ops{grid-column:2;flex-wrap:wrap}
+.pay-child{margin:8px 0 0}
+.stat-block{margin-bottom:18px}
+.stat-block h3:first-child{margin-top:4px}
+.rx-row{display:grid;grid-template-columns:minmax(0,1fr) 64px 92px 40px;gap:6px;margin-bottom:6px}
+.rx-row input,.rx-row select{padding:6px 8px;min-width:0}
+.rx-row button{padding:0;min-height:44px}
+.rx-list{font-size:13px;color:var(--sub);margin:0 0 8px}
+.rx-ok{font-size:13px;color:var(--ok)}
+.rx-no{font-size:13px;color:var(--danger)}
+.thumbs{display:flex;flex-wrap:wrap;gap:8px}
+.thumb{position:relative;width:76px;height:76px}
+.thumb img{width:100%;height:100%;object-fit:cover;border-radius:8px;border:1px solid var(--line);cursor:pointer;background:var(--line)}
+.thumb .x{position:absolute;top:-6px;right:-6px;width:26px;height:26px;min-height:0;padding:0;border-radius:50%;font-size:12px;background:var(--card)}
+.thumb.pending img{opacity:.75;border-style:dashed}
+label.filebtn{flex:1;display:flex;align-items:center;justify-content:center;margin:0;min-height:44px;padding:8px 10px;border:1px solid var(--line);border-radius:var(--r);background:var(--card);color:var(--text);font-size:15px;cursor:pointer}
+.sim{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:10px 12px;margin-bottom:8px}
+.sim-box{margin-top:12px;padding:8px 10px 2px;border:2px dashed var(--muted);border-radius:12px;background:var(--bg)}
+.sim.other{border-style:dashed;background:transparent}
+.sim .hint{margin:2px 0}
+.child-row{display:grid;grid-template-columns:minmax(0,1fr) 44px 128px;gap:6px;align-items:center;margin-bottom:8px}
+.child-row.off input{opacity:.55}
+.child-row input[type=color]{padding:2px;min-height:44px}
+.child-row .btns{grid-column:1 / -1;display:flex;gap:6px;justify-content:flex-end}
+@media (max-width:400px){.child-row{grid-template-columns:minmax(0,1fr) 44px}.child-row input[type=date]{grid-column:1 / -1}}
+.photo-dlg{width:min(96vw,900px);background:transparent}
+.photo-dlg img{display:block;width:100%;max-height:90vh;object-fit:contain;border-radius:10px;cursor:zoom-out}

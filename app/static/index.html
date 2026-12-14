@@ -15,10 +15,17 @@
 <body>
 <header class="top">
   <h1>우리 아이 병원 기록</h1>
-  <button id="btnSymptoms" class="ghost small" type="button">증상 관리</button>
+  <div class="top-btns">
+    <button id="btnSymptoms" class="ghost small" type="button">증상 관리</button>
+    <button id="btnSettings" class="ghost small" type="button" aria-label="설정">⚙ 설정</button>
+  </div>
 </header>
 
 <main>
+  <nav id="childBar" class="chips child-bar" aria-label="아이 선택"></nav>
+
+  <section id="warnings" class="warn-box" role="status" hidden></section>
+
   <section id="payments" hidden>
     <h2>확인이 필요한 결제 <span id="payCount" class="badge"></span></h2>
     <div id="payList"></div>
@@ -36,9 +43,7 @@
         <option value="all">전체</option>
       </select>
     </div>
-    <div id="kpis" class="grid"></div>
-    <h3>증상별 · 한 번 아플 때 평균 병원 방문</h3>
-    <div id="bySymptom" class="grid"></div>
+    <div id="stats"></div>
   </section>
 
   <section>
@@ -56,12 +61,17 @@
   <form id="fEpisode" novalidate>
     <h2 id="epTitle">새로 아프기 시작</h2>
     <p id="epSub" class="sub" hidden></p>
+    <div id="epChildRow">
+      <label for="epChild">누가 아픈가요?</label>
+      <select id="epChild"></select>
+    </div>
     <label>증상 (여러 개 고를 수 있어요)</label>
     <div id="epChips" class="chips"></div>
     <div class="inline">
       <input id="newSym" maxlength="20" placeholder="새 증상 추가 (예: 눈곱)" aria-label="새 증상 이름">
       <button type="button" id="btnAddSym" class="secondary">추가</button>
     </div>
+    <div id="epSimilar"></div>
     <div id="epDates">
       <label for="epStart">첫 증상 날짜</label>
       <input type="date" id="epStart">
@@ -89,6 +99,11 @@
     <label for="vHospital">병원</label>
     <input id="vHospital" list="hospitalList" maxlength="50" placeholder="튼튼소아과" autocomplete="off">
     <datalist id="hospitalList"></datalist>
+    <div id="vSwitch" hidden>
+      <label>병원을 바꾼 이유</label>
+      <div id="vReason" class="chips"></div>
+      <input id="vSwitchNote" maxlength="200" placeholder="메모 (선택)" aria-label="병원을 바꾼 이유 메모">
+    </div>
     <label>구분</label>
     <div class="seg" id="vKind" role="radiogroup">
       <label><input type="radio" name="kind" value="외래" checked><span>외래</span></label>
@@ -97,6 +112,17 @@
     </div>
     <label for="vDiag">진단 <span class="muted">(선택)</span></label>
     <input id="vDiag" maxlength="100" placeholder="급성 기관지염">
+    <label>다녀온 뒤 증상은? <span class="muted">(선택)</span></label>
+    <div id="vStatus" class="chips"></div>
+    <label>처방받은 약 <span class="muted">(선택)</span></label>
+    <div id="vRx"></div>
+    <button type="button" id="vRxAdd" class="secondary small">+ 약 추가</button>
+    <label>약 봉투·처방전 사진 <span class="muted">(선택)</span></label>
+    <div id="vPhotos" class="thumbs"></div>
+    <div class="inline">
+      <label class="filebtn">촬영하기<input id="vCam" type="file" accept="image/*" capture="environment" multiple hidden></label>
+      <label class="filebtn">앨범에서 고르기<input id="vAlbum" type="file" accept="image/*" multiple hidden></label>
+    </div>
     <details id="vMore">
       <summary>비용·메모 더 적기</summary>
       <label for="vCost">본인부담금 (원)</label>
@@ -107,7 +133,7 @@
     <p class="err" id="vErr" role="alert"></p>
     <div class="actions">
       <button type="button" class="secondary" data-close>취소</button>
-      <button type="submit" class="primary">저장</button>
+      <button type="submit" class="primary" id="vSave">저장</button>
     </div>
   </form>
 </dialog>
@@ -132,7 +158,16 @@
   <div class="dlg-body">
     <h2 id="dTitle"></h2>
     <p id="dSub" class="sub"></p>
+    <p id="dWarn" class="warn-line" hidden></p>
+    <div id="dFlow" class="flow"></div>
+    <div id="dRx"></div>
+    <h3>방문 기록</h3>
     <div id="dVisits"></div>
+    <details id="dPhotosBox" hidden>
+      <summary id="dPhotosSum">약 봉투 사진 모아 보기</summary>
+      <div id="dPhotos" class="thumbs"></div>
+    </details>
+    <div id="dSimilar"></div>
     <div class="actions wrap">
       <button type="button" id="dAddVisit" class="primary">병원 방문 추가</button>
       <button type="button" id="dRecover" class="secondary">다 나았어요</button>
@@ -140,6 +175,16 @@
       <button type="button" id="dDelete" class="danger">삭제</button>
       <button type="button" class="secondary" data-close>닫기</button>
     </div>
+  </div>
+</dialog>
+
+<!-- 다른 아이에게도 추가 -->
+<dialog id="dlgCopy">
+  <div class="dlg-body">
+    <h2>다른 아이에게도 추가</h2>
+    <p id="cSub" class="sub"></p>
+    <div id="cList" class="chips"></div>
+    <div class="actions"><button type="button" class="secondary" data-close>닫기</button></div>
   </div>
 </dialog>
 
@@ -156,6 +201,37 @@
     <p class="err" id="symErr" role="alert"></p>
     <div class="actions"><button type="button" class="secondary" data-close>닫기</button></div>
   </div>
+</dialog>
+
+<!-- 설정 -->
+<dialog id="dlgSettings">
+  <div class="dlg-body">
+    <h2>설정</h2>
+    <h3>아이</h3>
+    <p class="sub">보관한 아이는 선택 칩에서 숨겨지고, 기록은 그대로 남아요.</p>
+    <div id="setChildren"></div>
+    <h3>아이 추가</h3>
+    <div class="child-row">
+      <input id="newChildName" maxlength="20" placeholder="이름" aria-label="새 아이 이름">
+      <input id="newChildColor" type="color" aria-label="색">
+      <input id="newChildBirth" type="date" aria-label="생년월일">
+      <div class="btns"><button type="button" id="btnAddChild" class="secondary small">추가</button></div>
+    </div>
+    <h3>호전 확인 안내 기준</h3>
+    <p class="sub">진행 중인 아픔이 아래 중 하나에 해당하고, 가장 최근에 기록한 증상 변화가 '나아짐'이 아니면 맨 위에 안내가 떠요.</p>
+    <label for="setDays">아픈 지 N일 이상</label>
+    <input id="setDays" type="number" inputmode="numeric" min="1" max="365">
+    <label for="setVisits">병원 M회 이상</label>
+    <input id="setVisits" type="number" inputmode="numeric" min="1" max="365">
+    <div class="actions"><button type="button" id="btnSaveSettings" class="primary">기준 저장</button></div>
+    <p class="err" id="setErr" role="alert"></p>
+    <div class="actions"><button type="button" class="secondary" data-close>닫기</button></div>
+  </div>
+</dialog>
+
+<!-- 사진 크게 보기 -->
+<dialog id="dlgPhoto" class="photo-dlg">
+  <img id="photoBig" alt="사진" data-close>
 </dialog>
 
 <div id="toast" role="status" aria-live="polite"></div>
