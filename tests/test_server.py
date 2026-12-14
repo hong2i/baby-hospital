@@ -178,15 +178,45 @@ class PureLogicTest(unittest.TestCase):
         return server.improvement_warning(ep, visits, self.T, days, n)
 
     def test_warning_rule(self):
-        self.assertTrue(self.warn(self.ep(started=-4), []))                       # 5일째, 기록 없음
+        self.assertFalse(self.warn(self.ep(started=-4), []))                      # 5일째, 기록 없음 → 호전 경고 아님(기록 권유)
         self.assertFalse(self.warn(self.ep(started=-3), self.vs(None)))           # 4일째, 방문 1
-        self.assertTrue(self.warn(self.ep(started=-1), self.vs(None, None, None)))  # 방문 3회
+        self.assertFalse(self.warn(self.ep(started=-1), self.vs(None, None, None)))  # 방문 3회, 변화 기록 없음
         self.assertFalse(self.warn(self.ep(started=-4), self.vs("worse", "better")))  # 최근 기록 better
         self.assertFalse(self.warn(self.ep(started=-4), self.vs("better", None)))     # 기록된 것 중 최근이 better
         self.assertTrue(self.warn(self.ep(started=-4), self.vs("better", "same")))
         self.assertTrue(self.warn(self.ep(started=-4), self.vs("better", "worse")))
         self.assertFalse(self.warn(self.ep(started=-10, recovered=self.T.isoformat()), []))  # 회복함
         self.assertFalse(self.warn(self.ep(started=-4), [], days=6))              # 설정 값 반영
+
+    def test_status_no_record_vs_no_improve(self):  # item 6
+        st = lambda ep, vs, **k: server.improvement_status(ep, vs, self.T, k.get("days", 5), 3)
+        self.assertEqual(st(self.ep(started=-4), []), "no_record")
+        self.assertEqual(st(self.ep(started=-1), self.vs(None, None, None)), "no_record")
+        self.assertEqual(st(self.ep(started=-4), self.vs("same")), "no_improve")
+        self.assertEqual(st(self.ep(started=-4), self.vs("same", None)), "no_improve")
+        self.assertIsNone(st(self.ep(started=-4), self.vs("worse", "better")))
+        self.assertIsNone(st(self.ep(started=-3), []))                              # 기준 미달
+        self.assertIsNone(st(self.ep(started=-10, recovered=self.T.isoformat()), []))
+
+    def test_gaps_and_summary_averages(self):  # items 2, 4 (순수 함수)
+        e = lambda i, s, r, n=1, sy=(1,): {"id": i, "started_on": s, "recovered_on": r, "ongoing": r is None,
+                                          "days_sick": 3, "visit_count": n, "symptom_ids": list(sy), "visits": []}
+        eps = [e(1, "2026-01-01", "2026-01-05", 2), e(2, "2026-01-15", "2026-01-20", 4),
+               e(3, "2026-01-20", "2026-01-25"),            # 앞 회복일과 같은 날 시작 → 겹침, 제외
+               e(4, "2026-03-01", None, 0),                 # 진행 중, 앞(3)은 2026-01-25 회복 → 35일
+               e(5, "2026-04-01", None, 0)]                 # 앞(4)이 진행 중 → 제외
+        sm = server.child_summary(eps, {1: "열"})
+        self.assertEqual(sm["avg_visits"], 2.3)  # (2+4+1)/3 : 진행 중(0회) 제외
+        self.assertEqual(sm["by_symptom"][0]["avg_visits"], 2.3)
+        self.assertEqual(sm["recurrence"]["count"], 2)  # 1→2 (10일), 3→4 (35일)
+        self.assertEqual(sm["recurrence"]["last"], {"days": 35, "from": "2026-01-25", "to": "2026-03-01"})
+        self.assertEqual(sm["recurrence"]["avg_days"], 22.5)
+        self.assertEqual(sm["by_symptom"][0]["avg_gap_days"], 22.5)
+        only = server.child_summary([e(1, "2026-01-01", None, 0)], {1: "열"})
+        self.assertIsNone(only["avg_visits"])
+        self.assertIsNone(only["by_symptom"][0]["avg_visits"])
+        self.assertIsNone(only["recurrence"]["last"])
+        self.assertIsNone(only["recurrence"]["avg_days"])
 
 
 class ApiTest(ApiBase):
@@ -228,7 +258,7 @@ class ApiTest(ApiBase):
         self.assertEqual(ch[a]["avg_days_sick"], 5.0)
         self.assertIsNone(ch[b]["avg_days_sick"])
         self.assertEqual(ch[a]["by_symptom"][0]["avg_visits"], 2.0)
-        self.assertEqual(ch[b]["by_symptom"][0]["avg_visits"], 1.0)
+        self.assertIsNone(ch[b]["by_symptom"][0]["avg_visits"])  # b 는 진행 중뿐 → 평균 없음(–)
         eps = {e["id"]: e for e in st["episodes"]}
         self.assertEqual((eps[ea]["child_id"], eps[eb]["child_id"]), (a, b))
         self.assertEqual((eps[ea]["days_sick"], eps[ea]["visit_count"]), (5, 2))
@@ -254,6 +284,111 @@ class ApiTest(ApiBase):
         self.assertFalse(ep["warning"])  # 기록된 마지막(v2)이 better
         self.assertEqual(self.api("POST", "/api/visits", {"episode_id": e, "visited_on": day(), "hospital": "x",
                                                          "symptom_status": "great"})[0], 400)
+
+    def test_avg_excludes_ongoing_api(self):  # item 2
+        a = self.first_child()
+        done = self.episode(a, [1], started=-10, recovered=-6)
+        self.visit(done, -9); self.visit(done, -8)
+        live = self.episode(a, [1], started=-2)  # 진행 중, 방문 0
+        sm = self.state()["children"][0]["summary"]
+        self.assertEqual(sm["avg_visits"], 2.0)
+        self.assertEqual(sm["by_symptom"][0]["avg_visits"], 2.0)
+        self.assertEqual(sm["by_symptom"][0]["episodes"], 2)
+        self.visit(live, -1)
+        self.ok("PATCH", f"/api/episodes/{live}", {"recovered_on": day()})
+        self.assertEqual(self.state()["children"][0]["summary"]["avg_visits"], 1.5)
+
+    def test_recovery_not_before_last_visit(self):  # item 3
+        a = self.first_child()
+        e = self.episode(a, [1], started=-10)
+        self.visit(e, -5)
+        self.visit(e, -3)
+        st, d = self.api("PATCH", f"/api/episodes/{e}", {"recovered_on": day(-4)})
+        self.assertEqual(st, 400)
+        self.assertIn("방문 기록이 있어요", d["error"])
+        self.assertIn("회복일은 그 이후", d["error"])
+        self.ok("PATCH", f"/api/episodes/{e}", {"recovered_on": day(-3)})  # 같은 날 허용
+        self.ok("PATCH", f"/api/episodes/{e}", {"note": "메모"})            # 회복일을 안 건드리면 통과
+        # 회복 뒤 날짜로 방문 추가/이동 불가
+        st, d = self.api("POST", "/api/visits", {"episode_id": e, "visited_on": day(-2), "hospital": "x"})
+        self.assertEqual(st, 400)
+        self.assertIn("회복", d["error"])
+        e2 = self.episode(a, [1], started=-10)
+        v = self.visit(e2, -1)
+        self.ok("PATCH", f"/api/episodes/{e2}", {"recovered_on": day(0)})
+        self.assertEqual(self.api("PATCH", f"/api/visits/{v}", {"episode_id": e, "visited_on": day(-1)})[0], 400)
+        self.ok("PATCH", f"/api/visits/{v}", {"cost": 100})  # 날짜 그대로면 수정 가능
+        # 결제 알림으로 회복한 아픔에 방문 추가 불가
+        with self.db() as c:
+            c.execute("INSERT INTO payments(received_at, paid_on, merchant, amount, category, raw_hash, raw_text) "
+                      "VALUES ('t', ?, '튼튼소아과', 3000, '병원', 'hx', 'x')", (day(-1),))
+            pid = c.execute("SELECT id FROM payments").fetchone()[0]
+            c.commit()
+        self.assertEqual(self.api("POST", f"/api/payments/{pid}/link", {"child_id": a, "episode_id": e})[0], 400)
+
+    def test_recurrence_in_state(self):  # item 4
+        a = self.first_child()
+        self.episode(a, [1], started=-30, recovered=-25)
+        self.episode(a, [1], started=-10, recovered=-5)   # 간격 15일
+        self.episode(a, [2], started=-2)
+        r = self.state()["children"][0]["summary"]["recurrence"]
+        self.assertEqual((r["count"], r["avg_days"]), (2, 9.0))  # -25→-10: 15일, -5→-2: 3일
+        self.assertEqual(r["last"], {"days": 3, "from": day(-5), "to": day(-2)})
+
+    def test_warning_status_api(self):  # item 6
+        a = self.first_child()
+        e = self.episode(a, [1], started=-5)
+        ep = self.state()["episodes"][0]
+        self.assertEqual((ep["warning_status"], ep["warning"]), ("no_record", False))
+        self.assertEqual(ep["warning_message"], server.NO_RECORD_MESSAGE)
+        self.assertNotIn("병원", server.NO_RECORD_MESSAGE)
+        self.visit(e, -1, symptom_status="same")
+        ep = self.state()["episodes"][0]
+        self.assertEqual((ep["warning_status"], ep["warning"]), ("no_improve", True))
+        self.assertEqual(ep["warning_message"], server.WARN_MESSAGE)
+        self.visit(e, 0, symptom_status="better")
+        ep = self.state()["episodes"][0]
+        self.assertEqual((ep["warning_status"], ep["warning"], ep["warning_message"]), (None, False, None))
+
+    def test_csv_new_columns(self):  # item 7
+        a = self.first_child()
+        e = self.episode(a, [1, 2], started=-5)
+        self.visit(e, -3, hospital="A의원", symptom_status="same", note='메모, "쉼표"\n줄바꿈',
+                   prescriptions=[{"name": "시럽, 딸기", "days": 3, "effect": "not_worked"}])
+        self.visit(e, -1, hospital="B의원", symptom_status="better", switch_reason="no_effect",
+                   switch_note="안 들음; 옮김",
+                   prescriptions=[{"name": "항생제", "days": 5, "effect": "worked"}, {"name": "해열제", "effect": "unknown"}])
+        self.episode(a, [1], started=-1)  # 방문 없는 에피소드도 한 줄
+        st, _, data = self.raw("GET", "/api/export.csv")
+        rows = list(csv.reader(io.StringIO(data.decode("utf-8-sig"))))
+        self.assertEqual(rows[0][-3:], ["증상변화", "처방약(효과)", "병원변경이유"])
+        self.assertTrue(all(len(r) == len(rows[0]) for r in rows))
+        r1, r2 = rows[1], rows[2]
+        self.assertEqual(r1[10], '메모, "쉼표"\n줄바꿈')
+        self.assertEqual(r1[-3:], ["그대로", "시럽, 딸기 3일(안 들음)", ""])
+        self.assertEqual(r2[-3:], ["나아짐", "항생제 5일(들음); 해열제(모름)", "약 안 들음 안 들음; 옮김"])
+        self.assertEqual(rows[3][-3:], ["", "", ""])
+
+    def test_monthly_visits(self):  # item 8
+        a, b = self.first_child(), self.child("둘째")
+        e = self.episode(a, [1], started=-100)
+        self.visit(e, -90); self.visit(e, -89); self.visit(e, -1)
+        self.visit(self.episode(b, [1], started=-3), -1)
+        ch = {c["id"]: c["summary"]["monthly_visits"] for c in self.state()["children"]}
+        m = lambda off: day(off)[:7]
+        exp = {}
+        for off in (-90, -89, -1):
+            exp[m(off)] = exp.get(m(off), 0) + 1
+        self.assertEqual(ch[a], [{"month": k, "count": n} for k, n in sorted(exp.items())])
+        self.assertEqual(ch[b], [{"month": m(-1), "count": 1}])  # 아이별로 분리
+
+    def test_visits_by_date_available_for_period_filter(self):  # item 9: 클라이언트가 쓰는 방문 날짜 데이터
+        a = self.first_child()
+        e = self.episode(a, [1], started=-400, recovered=-1)
+        self.visit(e, -399); self.visit(e, -2)
+        ep = self.state()["episodes"][0]
+        self.assertEqual([v["visited_on"] for v in ep["visits"]], [day(-399), day(-2)])
+        self.assertEqual(ep["started_on"], day(-400))
 
     def test_similar_same_vs_other_child(self):
         a, b = self.first_child(), self.child("둘째")

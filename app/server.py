@@ -63,6 +63,10 @@ PHOTO_NAME_RX = re.compile(r"^[0-9a-f]{32}\.(jpg|png|webp)$")
 SCHEMA_VERSION = 1
 DEFAULT_SETTINGS = {"warn_days": 5, "warn_visits": 3}
 WARN_MESSAGE = "기록상 호전이 없어요. 담당 의사와 상의하거나 다른 병원·다른 방안을 고려해 보세요"
+NO_RECORD_MESSAGE = "증상 변화를 기록해 주세요"
+STATUS_KO = {"better": "나아짐", "same": "그대로", "worse": "나빠짐"}
+EFFECT_KO = {"worked": "들음", "not_worked": "안 들음", "unknown": "모름"}
+REASON_KO = {"no_effect": "약 안 들음", "no_improve": "호전 없음", "distance": "거리", "other": "기타"}
 STATUSES = ("better", "same", "worse")
 SWITCH_REASONS = ("no_effect", "no_improve", "distance", "other")
 EFFECTS = ("worked", "not_worked", "unknown")
@@ -363,6 +367,10 @@ def v_symptom_ids(conn, val):
     return ids
 
 
+def _md(d):
+    return f"{int(d[5:7])}/{int(d[8:10])}"
+
+
 def get_episode(conn, eid):
     row = conn.execute("SELECT * FROM episodes WHERE id = ?", (eid,)).fetchone()
     if row is None:
@@ -388,22 +396,27 @@ def days_sick(started_on, recovered_on, today_d):
     return max((end - date.fromisoformat(started_on)).days + 1, 1)
 
 
-def improvement_warning(ep, visits, today_d, warn_days, warn_visits):
-    """호전 확인 안내를 띄울지 판단한다 (의학적 판단이 아니라 기록 기준의 안내).
+def improvement_status(ep, visits, today_d, warn_days, warn_visits):
+    """호전 확인 안내 상태 (의학적 판단이 아니라 기록 기준의 안내). 한 아이의 에피소드/방문만 받는다.
 
-    아래를 모두 만족하면 True:
-      1. 에피소드가 진행 중이다 (recovered_on 이 없다)
-      2. 아픈 지 warn_days 일 이상이거나, 방문이 warn_visits 회 이상이다
-      3. 증상 변화(symptom_status)가 기록된 방문 중 가장 최근 것이 'better' 가 아니다
-         (기록된 방문이 하나도 없어도 True)
-    한 아이의 에피소드/방문만 받는다 — 아이를 섞어서 부르지 않는다.
+    None         — 안내 없음 (회복함 / 아직 기준 미달 / 가장 최근 증상 변화가 'better')
+    "no_record"  — 진행 중이고 기준(warn_days 일 이상 또는 warn_visits 회 이상)을 넘었는데
+                   증상 변화(symptom_status)가 기록된 방문이 하나도 없다 → 기록을 권하는 부드러운 안내만
+    "no_improve" — 위와 같고 기록은 있는데 가장 최근 기록이 'better' 가 아니다 → 호전 안내
     """
     if ep["recovered_on"]:
-        return False
+        return None
     if not (days_sick(ep["started_on"], None, today_d) >= warn_days or len(visits) >= warn_visits):
-        return False
+        return None
     rec = [v for v in sorted(visits, key=lambda v: (v["visited_on"], v["id"])) if v.get("symptom_status")]
-    return not rec or rec[-1]["symptom_status"] != "better"
+    if not rec:
+        return "no_record"
+    return "no_improve" if rec[-1]["symptom_status"] != "better" else None
+
+
+def improvement_warning(ep, visits, today_d, warn_days, warn_visits):
+    """호전 안내(WARN_MESSAGE)를 띄울지. 증상 변화 기록이 있고 최근 기록이 'better' 가 아닐 때만 True."""
+    return improvement_status(ep, visits, today_d, warn_days, warn_visits) == "no_improve"
 
 
 def hospital_flow(visits):
@@ -445,24 +458,51 @@ def similar_episodes(eps, child_id, symptom_ids, exclude_id=None, child_names=No
     return out
 
 
+def _gaps(eps):
+    """회복 → 다음 발병 간격. eps 를 첫 증상일 순으로 이웃한 쌍만 본다.
+    앞 에피소드가 회복 전(진행 중)이거나 기간이 겹치면(다음 발병일 <= 앞 회복일) 그 쌍은 뺀다.
+    [{"days", "from"(앞 회복일), "to"(다음 발병일)}] 를 발병일 순으로."""
+    es = sorted(eps, key=lambda e: (e["started_on"], e["id"]))
+    out = []
+    for a, b in zip(es, es[1:]):
+        if a["recovered_on"] and b["started_on"] > a["recovered_on"]:
+            days = (date.fromisoformat(b["started_on"]) - date.fromisoformat(a["recovered_on"])).days
+            out.append({"days": days, "from": a["recovered_on"], "to": b["started_on"]})
+    return out
+
+
 def child_summary(eps, symptom_names):
-    """한 아이의 에피소드(eps)만으로 계산한 요약. 다른 아이 데이터는 들어오지 않는다."""
+    """한 아이의 에피소드(eps)만으로 계산한 요약. 다른 아이 데이터는 들어오지 않는다.
+    평균(avg_visits, avg_days_sick, 증상별 avg_visits)은 모두 회복한(끝난) 에피소드만으로 계산한다."""
     done = [e for e in eps if not e["ongoing"]]
     by = {}
     for e in eps:
         for sid in e["symptom_ids"]:
-            by.setdefault(sid, []).append(e["visit_count"])
+            by.setdefault(sid, []).append(e)
     avg = lambda xs: round(sum(xs) / len(xs), 1) if xs else None
+    gaps = _gaps(eps)
+    monthly = {}
+    for e in eps:
+        for v in e["visits"]:
+            monthly[v["visited_on"][:7]] = monthly.get(v["visited_on"][:7], 0) + 1
+
+    def sym_row(sid, arr):
+        g = _gaps(arr)
+        return {"symptom_id": sid, "name": symptom_names.get(sid, "?"), "episodes": len(arr),
+                "finished": sum(1 for e in arr if not e["ongoing"]),
+                "avg_visits": avg([e["visit_count"] for e in arr if not e["ongoing"]]),
+                "avg_gap_days": avg([x["days"] for x in g]), "gap_count": len(g)}
     return {
         "episode_count": len(eps),
         "ongoing_count": len(eps) - len(done),
         "visit_count": sum(e["visit_count"] for e in eps),
         "total_cost": sum(v["cost"] or 0 for e in eps for v in e["visits"]),
-        "avg_visits": avg([e["visit_count"] for e in eps]),
+        "avg_visits": avg([e["visit_count"] for e in done]),
         "avg_days_sick": avg([e["days_sick"] for e in done]),
-        "by_symptom": sorted(
-            ({"symptom_id": sid, "name": symptom_names.get(sid, "?"), "episodes": len(arr), "avg_visits": avg(arr)}
-             for sid, arr in by.items()), key=lambda r: -r["episodes"]),
+        "by_symptom": sorted((sym_row(sid, arr) for sid, arr in by.items()), key=lambda r: -r["episodes"]),
+        "recurrence": {"last": gaps[-1] if gaps else None, "avg_days": avg([g["days"] for g in gaps]),
+                       "count": len(gaps)},
+        "monthly_visits": [{"month": m, "count": n} for m, n in sorted(monthly.items())],
     }
 
 
@@ -491,8 +531,9 @@ def load_episodes(conn, today_d, settings):
         ep["days_sick"] = days_sick(ep["started_on"], ep["recovered_on"], today_d)
         ep["visit_count"] = len(vs)
         ep["hospital_flow"] = hospital_flow(vs)
-        ep["warning"] = improvement_warning(ep, vs, today_d, settings["warn_days"], settings["warn_visits"])
-        ep["warning_message"] = WARN_MESSAGE if ep["warning"] else None
+        ep["warning_status"] = improvement_status(ep, vs, today_d, settings["warn_days"], settings["warn_visits"])
+        ep["warning"] = ep["warning_status"] == "no_improve"
+        ep["warning_message"] = {"no_improve": WARN_MESSAGE, "no_record": NO_RECORD_MESSAGE}.get(ep["warning_status"])
         ep["prescriptions"] = [{**p, "visit_id": v["id"]} for v in vs for p in v["prescriptions"]]
         ep["photo_ids"] = [i for v in vs for i in v["photo_ids"]]
     return sorted(eps.values(), key=lambda e: (e["started_on"], e["id"]), reverse=True)
@@ -685,9 +726,12 @@ def h_episode_update(conn, body, eid):
                  if "recovered_on" in body else ep["recovered_on"])
     if recovered and recovered < started:
         raise ApiError(400, "회복일이 첫 증상 날짜보다 빨라요")
-    first = conn.execute("SELECT MIN(visited_on) FROM visits WHERE episode_id = ?", (eid,)).fetchone()[0]
+    first, last = conn.execute("SELECT MIN(visited_on), MAX(visited_on) FROM visits WHERE episode_id = ?",
+                               (eid,)).fetchone()
     if first and first < started:
         raise ApiError(400, f"{first}에 방문 기록이 있어요. 첫 증상 날짜는 그 이전이어야 해요")
+    if "recovered_on" in body and recovered and last and recovered < last:  # 같은 날은 허용
+        raise ApiError(400, f"{_md(last)}에 방문 기록이 있어요. 회복일은 그 이후여야 해요")
     note = v_text(body["note"], "메모", 500) if "note" in body else ep["note"]
     conn.execute("UPDATE episodes SET started_on = ?, recovered_on = ?, note = ? WHERE id = ?",
                  (started, recovered, note, eid))
@@ -730,6 +774,9 @@ def _visit_fields(conn, body, current=None):
     visited = v_date(pick("visited_on"), "방문 날짜")
     if visited < ep["started_on"]:
         raise ApiError(400, f"방문 날짜가 첫 증상 날짜({ep['started_on']})보다 빨라요")
+    moved = not cur or visited != cur.get("visited_on") or eid != cur.get("episode_id")
+    if moved and ep["recovered_on"] and visited > ep["recovered_on"]:  # 옛 기록 수정은 막지 않는다
+        raise ApiError(400, f"{_md(ep['recovered_on'])}에 회복으로 기록돼 있어요. 방문 날짜는 회복일 이전이어야 해요")
     kind = pick("kind") or "외래"
     if kind not in VISIT_KINDS:
         raise ApiError(400, "구분 값이 올바르지 않아요")
@@ -1027,6 +1074,8 @@ def h_payment_link(conn, body, pid):
             raise ApiError(400, "그 아이의 아픔이 아니에요")
         if pay["paid_on"] < ep["started_on"]:
             raise ApiError(400, "결제일이 그 아픔의 첫 증상 날짜보다 빨라요")
+        if ep["recovered_on"] and pay["paid_on"] > ep["recovered_on"]:
+            raise ApiError(400, f"{_md(ep['recovered_on'])}에 회복으로 기록돼 있어요. 결제일이 회복일 이후예요")
     vid = conn.execute(
         "INSERT INTO visits(episode_id, visited_on, hospital, kind, cost, note) "
         "VALUES (?, ?, ?, '외래', 0, '카드 결제 알림으로 등록')",
@@ -1050,20 +1099,28 @@ def h_payment_not_child(conn, body, pid):
 def export_csv(conn) -> bytes:
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["에피소드ID", "아이", "증상", "첫증상일", "회복일", "방문일", "병원", "구분", "진단", "본인부담금", "방문메모", "에피소드메모"])
+    w.writerow(["에피소드ID", "아이", "증상", "첫증상일", "회복일", "방문일", "병원", "구분", "진단", "본인부담금", "방문메모", "에피소드메모",
+                "증상변화", "처방약(효과)", "병원변경이유"])
+    rx = {}
+    for r in conn.execute("SELECT visit_id, name, days, effect FROM prescriptions ORDER BY id"):
+        days = "" if r["days"] is None else f" {r['days']}일"
+        rx.setdefault(r["visit_id"], []).append(f"{r['name']}{days}({EFFECT_KO.get(r['effect'], r['effect'])})")
     rows = conn.execute("""
         SELECT e.id, c.name AS child_name, e.started_on, e.recovered_on, e.note AS enote,
                (SELECT GROUP_CONCAT(s.name, '/') FROM episode_symptoms es
                   JOIN symptom_types s ON s.id = es.symptom_type_id WHERE es.episode_id = e.id) AS symptoms,
-               v.visited_on, v.hospital, v.kind, v.diagnosis, v.cost, v.note AS vnote
+               v.id AS vid, v.visited_on, v.hospital, v.kind, v.diagnosis, v.cost, v.note AS vnote,
+               v.symptom_status, v.switch_reason, v.switch_note
         FROM episodes e LEFT JOIN children c ON c.id = e.child_id
         LEFT JOIN visits v ON v.episode_id = e.id
         ORDER BY e.started_on, v.visited_on, v.id""")
     for r in rows:
+        why = " ".join(x for x in (REASON_KO.get(r["switch_reason"], ""), r["switch_note"] or "") if x)
         w.writerow([r["id"], r["child_name"] or "", r["symptoms"] or "", r["started_on"], r["recovered_on"] or "",
                     r["visited_on"] or "", r["hospital"] or "", r["kind"] or "", r["diagnosis"] or "",
-                    "" if r["cost"] is None else r["cost"], r["vnote"] or "", r["enote"] or ""])
-    return ("﻿" + buf.getvalue()).encode("utf-8")  # BOM: 엑셀 한글 깨짐 방지
+                    "" if r["cost"] is None else r["cost"], r["vnote"] or "", r["enote"] or "",
+                    STATUS_KO.get(r["symptom_status"], ""), "; ".join(rx.get(r["vid"], [])), why])
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")  # BOM: 엑셀 한글 깨짐 방지
 
 
 ROUTES = [

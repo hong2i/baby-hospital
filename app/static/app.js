@@ -90,7 +90,7 @@ const scoped = () => { const c = curSel(); return c === "all" ? S.episodes : S.e
 
 function renderChildBar() {
   const bar = $("#childBar"), act = activeChildren();
-  if (act.length <= 1) { bar.replaceChildren(act[0] ? childTag(act[0].id, true) : null); return; }
+  if (act.length <= 1) { bar.replaceChildren(...[act[0] ? childTag(act[0].id, true) : null].filter(Boolean)); return; }
   const cur = curSel();
   const chip = (val, ...kids) => el("button", { type: "button", class: "chip", "aria-pressed": String(cur === val),
     onclick: () => {
@@ -105,16 +105,19 @@ function renderChildBar() {
 /* ---------- derived ---------- */
 const symName = (id) => (S.symptoms.find((s) => s.id === id) || {}).name || "?";
 const epLabel = (ep) => ep.symptom_ids.map(symName).join("·") || "아픔";
-function inPeriod(ep) {
-  const p = $("#period").value;
-  if (p === "all") return true;
-  const t = todayStr();
-  const end = ep.recovered_on || t;
-  if (p === "year") return end.slice(0, 4) === t.slice(0, 4) || ep.started_on.slice(0, 4) === t.slice(0, 4);
-  const from = toDate(t); from.setFullYear(from.getFullYear() - 1);
-  return toDate(end) >= from;
+/* 기간: 방문일(visited_on) 기준. 올해 = 1/1~, 최근 12개월 = 이번 달 포함 12개월(11개월 전 1일~) */
+function periodFrom() {
+  const p = $("#period").value, t = todayStr();
+  if (p === "year") return `${t.slice(0, 4)}-01-01`;
+  if (p === "12m") { const d = toDate(t); d.setDate(1); d.setMonth(d.getMonth() - 11); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-01`; }
+  return null;
 }
+const visitIn = (v) => { const f = periodFrom(); return !f || v.visited_on >= f; };
+const epStartIn = (ep) => { const f = periodFrom(); return !f || ep.started_on >= f; }; // '아픈 횟수' 기준: 첫 증상일
+const inPeriod = (ep) => epStartIn(ep) || ep.visits.some(visitIn); // 목록: 이 기간에 시작했거나 방문이 있는 기록
 const findEp = (id) => S.episodes.find((e) => e.id === id);
+const lastVisitOn = (ep) => ep && ep.visits.length ? ep.visits.reduce((m, v) => (v.visited_on > m ? v.visited_on : m), "") : null;
+const recoverBeforeVisit = (last) => `${md(last)}에 방문 기록이 있어요. 회복일은 그 이후여야 해요`;
 const rangeText = (ep) => `${md(ep.started_on)} ~ ${ep.recovered_on ? md(ep.recovered_on) : "진행 중"}`;
 const flowShort = (flow) => flow.map((f) => `${f.hospital} ${f.visits}회`).join(" → ");
 
@@ -130,11 +133,14 @@ function render() {
 
 function renderWarnings() {
   const box = $("#warnings");
-  const eps = scoped().filter((e) => e.warning);
+  const eps = scoped().filter((e) => e.warning_status);
   box.hidden = !eps.length;
-  box.replaceChildren(...eps.map((e) => el("button", { class: "warn-item", type: "button", onclick: () => openDetail(e.id),
-    text: `${childName(e.child_id)}: ${e.days_sick}일째·병원 ${e.visit_count}회, 호전 기록 없음 — ${e.warning_message}` })));
+  box.replaceChildren(...eps.map((e) => el("button", { class: "warn-item" + (e.warning ? "" : " soft"), type: "button", onclick: () => openDetail(e.id),
+    text: `${childName(e.child_id)}: ${warnText(e)}` })));
 }
+// warning_status: "no_improve"(증상 변화 기록이 있는데 호전 아님) | "no_record"(기록 자체가 없음 → 기록 권유만)
+const warnText = (e) => `${e.days_sick}일째·병원 ${e.visit_count}회` +
+  (e.warning ? `, 호전 기록 없음 — ${e.warning_message}` : ` — ${e.warning_message}`);
 
 function renderOngoing() {
   const box = $("#ongoing");
@@ -156,7 +162,7 @@ function renderOngoing() {
         `${md(ep.started_on)}부터 ${ep.days_sick}일째` +
         (ep.hospital_flow.length ? ` · 병원: ${ep.hospital_flow.map((f) => f.hospital).join(" → ")}` : " · 아직 병원 안 감") +
         (last ? ` · 마지막 방문 ${md(last.visited_on)}` : "") }),
-      ep.warning ? el("div", { class: "warn-line", text: ep.warning_message }) : null,
+      ep.warning_status ? el("div", { class: "warn-line" + (ep.warning ? "" : " soft"), text: ep.warning ? "호전 기록 없음" : ep.warning_message }) : null,
       el("div", { class: "row-btns" },
         el("button", { class: "primary", type: "button", text: "병원 다녀왔어요", onclick: () => openVisit(ep.id) }),
         el("button", { class: "secondary", type: "button", text: "다 나았어요", onclick: () => openRecover(ep.id) })),
@@ -167,39 +173,76 @@ function renderOngoing() {
 function renderStats() {
   const cur = curSel(), box = $("#stats");
   const kids = cur === "all" ? S.children : [childById(cur)].filter(Boolean);
-  const groups = kids.map((c) => [c, S.episodes.filter((e) => e.child_id === c.id && inPeriod(e))])
-    .filter(([, eps]) => cur !== "all" || eps.length); // 아이별로 따로 계산한다 (섞지 않음)
+  // 아이별로 따로 계산한다 (섞지 않음). 아픈 횟수=기간 안에 시작한 기록, 방문·비용=기간 안에 다녀온 방문만
+  const groups = kids.map((c) => {
+    const all = S.episodes.filter((e) => e.child_id === c.id);
+    return [c, all.filter(epStartIn), all.flatMap((e) => e.visits).filter(visitIn)];
+  }).filter(([, eps, vs]) => cur !== "all" || eps.length || vs.length);
   if (!groups.length) { box.replaceChildren(el("div", { class: "empty", text: "아직 기록이 없어요" })); return; }
-  box.replaceChildren(...groups.map(([c, eps]) => statsBlock(c, eps, cur === "all")));
+  box.replaceChildren(...groups.map(([c, eps, vs]) => statsBlock(c, eps, vs, cur === "all")));
 }
-function statsBlock(c, eps, named) {
-  const visits = eps.flatMap((e) => e.visits);
+function monthRows(c) { // 서버가 센 월별 방문 수를 기간에 맞는 달 목록으로 (0회인 달도 표시)
+  const cnt = new Map(((c.summary || {}).monthly_visits || []).map((m) => [m.month, m.count]));
+  const t = todayStr(), end = t.slice(0, 7), f = periodFrom();
+  let start = f ? f.slice(0, 7) : [...cnt.keys()].sort()[0];
+  if (!start) return [];
+  const out = [];
+  let [y, m] = start.split("-").map(Number);
+  for (let guard = 0; guard < 600; guard++) {
+    const key = `${y}-${String(m).padStart(2, "0")}`;
+    out.push([key, cnt.get(key) || 0]);
+    if (key >= end) break;
+    if (++m > 12) { m = 1; y++; }
+  }
+  return out;
+}
+function monthChart(c) {
+  const rows = monthRows(c), max = Math.max(1, ...rows.map((r) => r[1]));
+  if (!rows.some((r) => r[1])) return el("div", { class: "empty", text: "이 기간에 병원 방문이 없어요" });
+  return el("div", { class: "mchart" }, rows.map(([k, n]) => el("div", { class: "mrow" },
+    el("span", { class: "ml", text: k.replace("-", ".") }),
+    el("span", { class: "mtrack" }, el("i", { class: "mbar", style: `width:${(n / max) * 100}%` })),
+    el("span", { class: "mn", text: n ? `${n}회` : "" }))));
+}
+function statsBlock(c, eps, visits, named) {
   const done = eps.filter((e) => !e.ongoing);
   const er = visits.filter((v) => v.kind !== "외래").length;
   const cost = visits.reduce((s, v) => s + (v.cost || 0), 0);
+  const rec = (c.summary || {}).recurrence || {};
+  const last = rec.last;
   const kpis = [
     ["아픈 횟수", `${eps.length}번`],
-    ["한 번 아플 때 평균 병원", eps.length ? `${fmt1(avg(eps.map((e) => e.visit_count)))}회` : "–"],
-    ["평균 아픈 기간", done.length ? `${fmt1(avg(done.map((e) => e.days_sick)))}일` : "–"],
+    ["한 번 아플 때 평균 병원 (나은 기록만)", done.length ? `${fmt1(avg(done.map((e) => e.visit_count)))}회` : "–"],
+    ["평균 아픈 기간 (나은 기록만)", done.length ? `${fmt1(avg(done.map((e) => e.days_sick)))}일` : "–"],
     ["병원 방문 합계", `${visits.length}회` + (er ? ` (응급·입원 ${er})` : "")],
     ["본인부담 합계", cost ? won(cost) : "–"],
+    [last ? `직전 회복 → 다음 발병 (${md(last.from)} → ${md(last.to)})` : "직전 회복 → 다음 발병", last ? `${last.days}일` : "–"],
+    ["회복 → 다음 발병 평균 (전체 기간)", rec.avg_days !== null && rec.avg_days !== undefined ? `${fmt1(rec.avg_days)}일` : "–"],
   ];
   const by = new Map();
   for (const e of eps) for (const sid of e.symptom_ids) {
-    if (!by.has(sid)) by.set(sid, []);
-    by.get(sid).push(e.visit_count);
+    if (!by.has(sid)) by.set(sid, { n: 0, doneVisits: [] });
+    const r = by.get(sid);
+    r.n++;
+    if (!e.ongoing) r.doneVisits.push(e.visit_count);
   }
-  const rows = [...by.entries()].sort((a, b) => b[1].length - a[1].length);
+  const rows = [...by.entries()].sort((a, b) => b[1].n - a[1].n);
+  const gapOf = (sid) => ((c.summary || {}).by_symptom || []).find((r) => r.symptom_id === sid);
   return el("div", { class: "stat-block" },
     named ? el("h3", {}, childTag(c.id)) : null,
+    el("p", { class: "hint", text: "아픈 횟수는 첫 증상일이 이 기간인 기록, 병원 방문·비용은 이 기간에 다녀온 방문만 센 값이에요. 평균은 다 나은 기록만 계산해요." }),
     el("div", { class: "grid" }, kpis.map(([l, v]) =>
       el("div", { class: "kpi" }, el("div", { class: "l", text: l }), el("div", { class: "v", text: v })))),
     el("h3", { text: "증상별 · 한 번 아플 때 평균 병원 방문" }),
-    el("div", { class: "grid" }, rows.length ? rows.map(([sid, arr]) =>
-      el("div", { class: "kpi" },
-        el("div", { class: "l", text: `${symName(sid)} · ${arr.length}번 아픔` }),
-        el("div", { class: "v", text: `평균 ${fmt1(avg(arr))}회` }))) :
-      [el("div", { class: "empty", text: "아직 기록이 없어요" })]));
+    el("div", { class: "grid" }, rows.length ? rows.map(([sid, r]) => {
+      const g = gapOf(sid);
+      return el("div", { class: "kpi" },
+        el("div", { class: "l", text: `${symName(sid)} · ${r.n}번 아픔` }),
+        el("div", { class: "v", text: r.doneVisits.length ? `평균 ${fmt1(avg(r.doneVisits))}회` : "–" }),
+        g && g.avg_gap_days !== null ? el("div", { class: "l", text: `다음 발병까지 평균 ${fmt1(g.avg_gap_days)}일` }) : null);
+    }) : [el("div", { class: "empty", text: "아직 기록이 없어요" })]),
+    el("h3", { text: "월별 병원 방문" }),
+    monthChart(c));
 }
 
 function renderTimeline() {
@@ -235,11 +278,12 @@ function renderSimilar(box, d, showEmpty) {
     s.worked.length ? el("div", { class: "rx-ok", text: `들은 약: ${s.worked.join(", ")}` }) : null,
     s.not_worked.length ? el("div", { class: "rx-no", text: `안 들은 약: ${s.not_worked.join(", ")}` }) : null);
   const same = d.same_child, other = d.other_children;
-  box.replaceChildren(
+  box.replaceChildren(...[
     same.length ? el("div", {}, el("h3", { text: "같은 아이의 비슷했던 기록" }), same.map((s) => card(s, false))) : null,
     other.length ? el("div", { class: "sim-box" }, el("h3", { text: "참고: 다른 아이" }),
       el("div", { class: "hint", text: "다른 아이의 약은 참고용이에요. 약은 의사·약사와 상의하세요" }), other.map((s) => card(s, true))) : null,
-    !same.length && !other.length && showEmpty ? el("div", { class: "empty", text: "같은 증상의 지난 기록이 없어요" }) : null);
+    !same.length && !other.length && showEmpty ? el("div", { class: "empty", text: "같은 증상의 지난 기록이 없어요" }) : null,
+  ].filter(Boolean));
 }
 
 /* ---------- payments inbox ---------- */
@@ -395,6 +439,8 @@ $("#fEpisode").addEventListener("submit", async (ev) => {
       const start = $("#epStart").value, end = $("#epEnd").value;
       if (!start) { err.textContent = "첫 증상 날짜를 입력하세요"; return; }
       if (end && end < start) { err.textContent = "회복일이 첫 증상 날짜보다 빨라요"; return; }
+      const lastV = epCtx.id ? lastVisitOn(findEp(epCtx.id)) : null;
+      if (end && lastV && end < lastV) { err.textContent = recoverBeforeVisit(lastV); return; }
       const body = { started_on: start, recovered_on: end || null, note: $("#epNote").value, symptom_ids: ids };
       if (epCtx.id) await api("PATCH", `/api/episodes/${epCtx.id}`, body);
       else await api("POST", "/api/episodes", { ...body, child_id: epCtx.childId });
@@ -506,7 +552,7 @@ function openVisit(episodeId, visit = null) {
   if (target && !pool.includes(target)) pool = pool.concat(target);
   if (!pool.length) { toast("먼저 '새로 아프기 시작'으로 아픔을 기록하세요", true); return; }
   visitCtx = {
-    id: visit ? visit.id : null, status: visit ? visit.symptom_status : null,
+    id: visit ? visit.id : null, origDate: visit ? visit.visited_on : null, origEp: visit ? episodeId : null, status: visit ? visit.symptom_status : null,
     reason: visit ? visit.switch_reason : null, switchOn: false,
     rx: visit ? visit.prescriptions.map((p) => ({ name: p.name, days: p.days === null ? "" : String(p.days), effect: p.effect })) : [],
     photoIds: visit ? visit.photo_ids.slice() : [], pending: [], defaultHospital: "",
@@ -574,6 +620,10 @@ $("#fVisit").addEventListener("submit", async (ev) => {
   if (!body.hospital) { err.textContent = "병원 이름을 입력하세요"; return; }
   const ep = findEp(body.episode_id);
   if (ep && body.visited_on < ep.started_on) { err.textContent = `첫 증상 날짜(${md(ep.started_on)})보다 빠른 날짜예요`; return; }
+  const moved = !visitCtx.id || body.visited_on !== visitCtx.origDate || body.episode_id !== visitCtx.origEp;
+  if (ep && moved && ep.recovered_on && body.visited_on > ep.recovered_on) {
+    err.textContent = `${md(ep.recovered_on)}에 회복으로 기록돼 있어요. 방문 날짜는 회복일 이전이어야 해요`; return;
+  }
   const btn = $("#vSave");
   btn.disabled = true;
   try {
@@ -612,6 +662,8 @@ $("#fRecover").addEventListener("submit", async (ev) => {
   const ep = findEp(recoverId), d = $("#rDate").value;
   if (!d) { $("#rErr").textContent = "날짜를 입력하세요"; return; }
   if (d < ep.started_on) { $("#rErr").textContent = "첫 증상 날짜보다 빨라요"; return; }
+  const lastV = lastVisitOn(ep);
+  if (lastV && d < lastV) { $("#rErr").textContent = recoverBeforeVisit(lastV); return; }
   try {
     await api("PATCH", `/api/episodes/${recoverId}`, { recovered_on: d });
     $("#dlgRecover").close();
@@ -649,8 +701,9 @@ function openDetail(id) {
     (firstGap !== null ? ` · 증상 후 ${firstGap}일 만에 첫 방문` : "") + (cost ? ` · ${won(cost)}` : "") +
     (ep.note ? `\n메모: ${ep.note}` : "");
   $("#dSub").style.whiteSpace = "pre-line";
-  $("#dWarn").hidden = !ep.warning;
-  $("#dWarn").textContent = ep.warning ? `${ep.days_sick}일째·병원 ${ep.visit_count}회, 호전 기록 없음 — ${ep.warning_message}` : "";
+  $("#dWarn").hidden = !ep.warning_status;
+  $("#dWarn").className = "warn-line" + (ep.warning ? "" : " soft");
+  $("#dWarn").textContent = ep.warning_status ? warnText(ep) : "";
   $("#dFlow").textContent = flowLine(ep);
   $("#dRx").replaceChildren(...(ep.prescriptions.length ? [el("h3", { text: "처방받은 약" }),
     ...ep.prescriptions.map((p) => {
