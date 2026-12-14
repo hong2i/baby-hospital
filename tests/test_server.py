@@ -204,7 +204,7 @@ class PureLogicTest(unittest.TestCase):
         eps = [e(1, "2026-01-01", "2026-01-05", 2), e(2, "2026-01-15", "2026-01-20", 4),
                e(3, "2026-01-20", "2026-01-25"),            # 앞 회복일과 같은 날 시작 → 겹침, 제외
                e(4, "2026-03-01", None, 0),                 # 진행 중, 앞(3)은 2026-01-25 회복 → 35일
-               e(5, "2026-04-01", None, 0)]                 # 앞(4)이 진행 중 → 제외
+               e(5, "2026-04-01", None, 0)]                 # 앞(4)이 진행 중 → 1/25 회복일은 이미 사용, 제외
         sm = server.child_summary(eps, {1: "열"})
         self.assertEqual(sm["avg_visits"], 2.3)  # (2+4+1)/3 : 진행 중(0회) 제외
         self.assertEqual(sm["by_symptom"][0]["avg_visits"], 2.3)
@@ -217,6 +217,19 @@ class PureLogicTest(unittest.TestCase):
         self.assertIsNone(only["by_symptom"][0]["avg_visits"])
         self.assertIsNone(only["recurrence"]["last"])
         self.assertIsNone(only["recurrence"]["avg_days"])
+
+    def test_gaps_nested_episode(self):  # 긴 기록 안의 짧은 기록: 긴 쪽 회복일 기준
+        e = lambda i, s, r: {"id": i, "started_on": s, "recovered_on": r}
+        g = server._gaps([e(1, "2026-01-01", "2026-01-20"), e(2, "2026-01-05", "2026-01-07"),
+                          e(3, "2026-01-25", None)])
+        self.assertEqual(g, [{"days": 5, "from": "2026-01-20", "to": "2026-01-25"}])
+
+    def test_gaps_recovery_used_once(self):  # 한 회복일은 간격 하나만
+        e = lambda i, s, r: {"id": i, "started_on": s, "recovered_on": r}
+        g = server._gaps([e(1, "2026-01-01", "2026-01-05"), e(2, "2026-01-10", None),
+                          e(3, "2026-01-12", "2026-01-15"), e(4, "2026-01-20", "2026-01-22")])
+        self.assertEqual(g, [{"days": 5, "from": "2026-01-05", "to": "2026-01-10"},
+                             {"days": 5, "from": "2026-01-15", "to": "2026-01-20"}])
 
 
 class ApiTest(ApiBase):

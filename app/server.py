@@ -459,15 +459,24 @@ def similar_episodes(eps, child_id, symptom_ids, exclude_id=None, child_names=No
 
 
 def _gaps(eps):
-    """회복 → 다음 발병 간격. eps 를 첫 증상일 순으로 이웃한 쌍만 본다.
-    앞 에피소드가 회복 전(진행 중)이거나 기간이 겹치면(다음 발병일 <= 앞 회복일) 그 쌍은 뺀다.
-    [{"days", "from"(앞 회복일), "to"(다음 발병일)}] 를 발병일 순으로."""
-    es = sorted(eps, key=lambda e: (e["started_on"], e["id"]))
+    """회복 → 다음 발병 간격. eps 를 첫 증상일 순으로 보며, 앞서 회복한 에피소드들의
+    가장 늦은 회복일(긴 기록 안에 짧은 기록이 겹쳐도 긴 쪽 기준)부터 다음 발병일까지를 잰다.
+    한 회복일은 간격을 한 번만 만든다(이미 쓴 회복일 뒤에 또 시작한 에피소드는 제외).
+    더 늦은 회복일이 나와 기준이 바뀌면 다시 쓸 수 있다.
+    진행 중(회복 전) 에피소드는 간격을 막지도 만들어 내지도 않는다(회복일 기준에서 무시).
+    다음 발병일 <= 가장 늦은 회복일(같은 날·겹침)이면 뺀다.
+    [{"days", "from"(가장 늦은 회복일), "to"(다음 발병일)}] 를 발병일 순으로."""
     out = []
-    for a, b in zip(es, es[1:]):
-        if a["recovered_on"] and b["started_on"] > a["recovered_on"]:
-            days = (date.fromisoformat(b["started_on"]) - date.fromisoformat(a["recovered_on"])).days
-            out.append({"days": days, "from": a["recovered_on"], "to": b["started_on"]})
+    latest = None
+    used = False
+    for b in sorted(eps, key=lambda e: (e["started_on"], e["id"])):
+        if latest and not used and b["started_on"] > latest:
+            days = (date.fromisoformat(b["started_on"]) - date.fromisoformat(latest)).days
+            out.append({"days": days, "from": latest, "to": b["started_on"]})
+            used = True
+        if b["recovered_on"] and (not latest or b["recovered_on"] > latest):
+            latest = b["recovered_on"]
+            used = False
     return out
 
 

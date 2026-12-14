@@ -179,12 +179,14 @@ function renderStats() {
     return [c, all.filter(epStartIn), all.flatMap((e) => e.visits).filter(visitIn)];
   }).filter(([, eps, vs]) => cur !== "all" || eps.length || vs.length);
   if (!groups.length) { box.replaceChildren(el("div", { class: "empty", text: "아직 기록이 없어요" })); return; }
-  box.replaceChildren(...groups.map(([c, eps, vs]) => statsBlock(c, eps, vs, cur === "all")));
+  box.replaceChildren(
+    el("p", { class: "hint", text: "아픈 횟수는 첫 증상일이 이 기간인 기록, 병원 방문·비용은 이 기간에 다녀온 방문만 센 값이에요. 평균은 다 나은 기록만 계산해요." }),
+    ...groups.map(([c, eps, vs]) => statsBlock(c, eps, vs, cur === "all")));
 }
-function monthRows(c) { // 서버가 센 월별 방문 수를 기간에 맞는 달 목록으로 (0회인 달도 표시)
+function monthRows(c) { // 서버가 센 월별 방문 수를, 기간 안에서 처음 방문한 달부터 이번 달까지 (사이의 0회인 달도 표시)
   const cnt = new Map(((c.summary || {}).monthly_visits || []).map((m) => [m.month, m.count]));
   const t = todayStr(), end = t.slice(0, 7), f = periodFrom();
-  let start = f ? f.slice(0, 7) : [...cnt.keys()].sort()[0];
+  const start = [...cnt.keys()].filter((k) => cnt.get(k) && (!f || k >= f.slice(0, 7))).sort()[0];
   if (!start) return [];
   const out = [];
   let [y, m] = start.split("-").map(Number);
@@ -199,10 +201,11 @@ function monthRows(c) { // 서버가 센 월별 방문 수를 기간에 맞는 �
 function monthChart(c) {
   const rows = monthRows(c), max = Math.max(1, ...rows.map((r) => r[1]));
   if (!rows.some((r) => r[1])) return el("div", { class: "empty", text: "이 기간에 병원 방문이 없어요" });
-  return el("div", { class: "mchart" }, rows.map(([k, n]) => el("div", { class: "mrow" },
-    el("span", { class: "ml", text: k.replace("-", ".") }),
-    el("span", { class: "mtrack" }, el("i", { class: "mbar", style: `width:${(n / max) * 100}%` })),
-    el("span", { class: "mn", text: n ? `${n}회` : "" }))));
+  return el("div", { class: "mchart" }, rows.map(([k, n], i) => el("div", { class: "mcol" },
+    el("span", { class: "mn", text: n ? String(n) : "" }),
+    el("span", { class: "mtrack" }, el("i", { class: "mbar", style: `height:${(n / max) * 100}%` })),
+    el("span", { class: "ml", text: `${Number(k.slice(5))}월` }),
+    el("span", { class: "my", text: i === 0 || k.endsWith("-01") ? `'${k.slice(2, 4)}` : "" }))));
 }
 function statsBlock(c, eps, visits, named) {
   const done = eps.filter((e) => !e.ongoing);
@@ -216,7 +219,7 @@ function statsBlock(c, eps, visits, named) {
     ["평균 아픈 기간 (나은 기록만)", done.length ? `${fmt1(avg(done.map((e) => e.days_sick)))}일` : "–"],
     ["병원 방문 합계", `${visits.length}회` + (er ? ` (응급·입원 ${er})` : "")],
     ["본인부담 합계", cost ? won(cost) : "–"],
-    [last ? `직전 회복 → 다음 발병 (${md(last.from)} → ${md(last.to)})` : "직전 회복 → 다음 발병", last ? `${last.days}일` : "–"],
+    [last ? `직전 회복 → 다음 발병 (${md(last.from)} → ${md(last.to)}, 전체 기간)` : "직전 회복 → 다음 발병 (전체 기간)", last ? `${last.days}일` : "–"],
     ["회복 → 다음 발병 평균 (전체 기간)", rec.avg_days !== null && rec.avg_days !== undefined ? `${fmt1(rec.avg_days)}일` : "–"],
   ];
   const by = new Map();
@@ -230,7 +233,6 @@ function statsBlock(c, eps, visits, named) {
   const gapOf = (sid) => ((c.summary || {}).by_symptom || []).find((r) => r.symptom_id === sid);
   return el("div", { class: "stat-block" },
     named ? el("h3", {}, childTag(c.id)) : null,
-    el("p", { class: "hint", text: "아픈 횟수는 첫 증상일이 이 기간인 기록, 병원 방문·비용은 이 기간에 다녀온 방문만 센 값이에요. 평균은 다 나은 기록만 계산해요." }),
     el("div", { class: "grid" }, kpis.map(([l, v]) =>
       el("div", { class: "kpi" }, el("div", { class: "l", text: l }), el("div", { class: "v", text: v })))),
     el("h3", { text: "증상별 · 한 번 아플 때 평균 병원 방문" }),
@@ -239,7 +241,7 @@ function statsBlock(c, eps, visits, named) {
       return el("div", { class: "kpi" },
         el("div", { class: "l", text: `${symName(sid)} · ${r.n}번 아픔` }),
         el("div", { class: "v", text: r.doneVisits.length ? `평균 ${fmt1(avg(r.doneVisits))}회` : "–" }),
-        g && g.avg_gap_days !== null ? el("div", { class: "l", text: `다음 발병까지 평균 ${fmt1(g.avg_gap_days)}일` }) : null);
+        g && g.avg_gap_days !== null ? el("div", { class: "l", text: `다음 발병까지 평균 ${fmt1(g.avg_gap_days)}일 (전체 기간)` }) : null);
     }) : [el("div", { class: "empty", text: "아직 기록이 없어요" })]),
     el("h3", { text: "월별 병원 방문" }),
     monthChart(c));
