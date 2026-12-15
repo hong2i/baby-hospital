@@ -15,9 +15,15 @@ services:
       - SESSION_DAYS=${SESSION_DAYS:-180}
       - BACKUP_KEEP_DAYS=${BACKUP_KEEP_DAYS:-30}
       - TZ_OFFSET_HOURS=9
+      - PYTHONDONTWRITEBYTECODE=1    # 읽기 전용 파일 시스템에서 .pyc 쓰기 시도 안 함
     volumes:
       - ./app:/app:ro
       - ./data:/data
+    read_only: true                  # 컨테이너 파일 시스템은 읽기 전용. 쓰기는 /data(기록)와 /tmp(임시)만
+    tmpfs:
+      - /tmp:size=16m                # SQLite 임시 파일용 (메모리, 재시작하면 비워짐)
+    security_opt:
+      - no-new-privileges:true       # 컨테이너 안에서 권한 상승 차단
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"]
       interval: 60s

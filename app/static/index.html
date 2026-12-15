@@ -34,6 +34,8 @@
   <section id="ongoing"></section>
   <button id="btnNewEpisode" class="secondary wide" type="button">+ 새로 아프기 시작</button>
 
+  <section id="meds" hidden></section>
+
   <section>
     <div class="sec-head">
       <h2>요약</h2>
@@ -115,6 +117,14 @@
     <label>다녀온 뒤 증상은? <span class="muted">(선택)</span></label>
     <div id="vStatus" class="chips"></div>
     <label>처방받은 약 <span class="muted">(선택)</span></label>
+    <details id="vRxPaste" class="rx-paste">
+      <summary>약 봉투 글자 붙여넣기로 채우기</summary>
+      <p class="hint">아이폰 사진 앱에서 약 봉투 사진을 열고, 약 이름이 적힌 부분의 글자를 길게 눌러 <b>복사</b>한 뒤 여기에 붙여 넣으세요.
+        이름·전화번호·조제번호가 있는 줄은 자동으로 빼고, 붙여 넣은 글자는 저장하지 않아요.</p>
+      <textarea id="vRxText" rows="4" maxlength="4000" placeholder="코푸시럽 5mL 1일 3회 3일분 식후 30분" aria-label="약 봉투에서 복사한 글자"></textarea>
+      <button type="button" id="vRxFind" class="secondary small">약 찾기</button>
+      <div id="vRxFound"></div>
+    </details>
     <div id="vRx"></div>
     <button type="button" id="vRxAdd" class="secondary small">+ 약 추가</button>
     <label>약 봉투·처방전 사진 <span class="muted">(선택)</span></label>
@@ -160,6 +170,7 @@
     <p id="dSub" class="sub"></p>
     <p id="dWarn" class="warn-line" hidden></p>
     <div id="dFlow" class="flow"></div>
+    <div id="dCompare"></div>
     <div id="dRx"></div>
     <h3>방문 기록</h3>
     <div id="dVisits"></div>

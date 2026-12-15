@@ -9,6 +9,15 @@ const PALETTE = ["#257de0", "#e0527a", "#2fa36b", "#e0912f", "#8a5fd0", "#17a2b8
 const STATUS_LABEL = { better: "나아짐", same: "그대로", worse: "나빠짐" };
 const EFFECT_LABEL = { worked: "들음", not_worked: "안 들음", unknown: "모름" };
 const REASON_LABEL = { no_effect: "약 안 들음", no_improve: "호전 없음", distance: "거리", other: "기타" };
+const RX_STATUS_LABEL = { unknown: "확인 전", taking: "복용 중", finished: "다 먹음", stopped: "중단" };
+/* 같은 저장 요청을 두 번 보내도 한 번만 저장되게 하는 번호 (http 에서도 동작하도록 getRandomValues 사용) */
+function newRid() {
+  const a = new Uint8Array(16);
+  crypto.getRandomValues(a);
+  return [...a].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+const rxDetail = (p) => [p.dose, p.per_day ? `하루 ${p.per_day}회` : "", p.days ? `${p.days}일` : "", p.timing]
+  .filter(Boolean).join(" · ");
 
 /* ---------- helpers ---------- */
 function el(tag, attrs = {}, ...kids) {
@@ -128,6 +137,7 @@ function render() {
   renderWarnings();
   renderPayments();
   renderOngoing();
+  renderMeds();
   renderStats();
   renderTimeline();
 }
@@ -163,12 +173,47 @@ function renderOngoing() {
         `${md(ep.started_on)}부터 ${ep.days_sick}일째` +
         (ep.hospital_flow.length ? ` · 병원: ${ep.hospital_flow.map((f) => f.hospital).join(" → ")}` : " · 아직 병원 안 감") +
         (last ? ` · 마지막 방문 ${md(last.visited_on)}` : "") }),
+      ep.compare && ep.compare.status === "ok"
+        ? el("div", { class: "cmp-line", text: `지난 아픔이 나은 뒤 ${ep.compare.gap_days}일 만에 다시 아팠어요 (${md(ep.compare.gap_from)} → ${md(ep.compare.gap_to)})` }) : null,
       ep.warning_status ? el("div", { class: "warn-line" + (ep.warning ? "" : " soft"), text: ep.warning ? "호전 기록 없음" : ep.warning_message }) : null,
       el("div", { class: "row-btns" },
         el("button", { class: "primary", type: "button", text: "병원 다녀왔어요", onclick: () => openVisit(ep.id) }),
         el("button", { class: "secondary", type: "button", text: "다 나았어요", onclick: () => openRecover(ep.id) })),
       el("button", { class: "ghost small", type: "button", text: "자세히 보기", onclick: () => openDetail(ep.id) })));
   }
+}
+
+/* 지금 먹는 약: 보호자가 '복용 중'으로 고른 약 + 처방 일수 안인데 아직 확인 안 한 약 (아이별, 섞지 않음) */
+function renderMeds() {
+  const box = $("#meds"), cur = curSel();
+  const kids = (cur === "all" ? activeChildren() : [childById(cur)]).filter(Boolean)
+    .filter((c) => c.medications && (c.medications.taking.length || c.medications.to_check.length));
+  box.hidden = !kids.length;
+  if (!kids.length) { box.replaceChildren(); return; }
+  const setStatus = async (m, status, msg) => {
+    try { await api("PATCH", `/api/prescriptions/${m.id}`, { status }); toast(msg); await reload(); }
+    catch (e) { toast(e.message, true); }
+  };
+  const openSrc = (m) => { const ep = findEp(m.episode_id); const v = ep && ep.visits.find((x) => x.id === m.visit_id); if (v) openVisit(ep.id, v); };
+  const line = (m) => {
+    const range = m.days ? `처방 ${m.days}일 중 ${Math.min(m.day_n, m.days)}일째` : "처방 일수 없음";
+    return el("button", { type: "button", class: "med-name", onclick: () => openSrc(m), "aria-label": `${m.name} 방문 기록 열기` },
+      el("b", { text: m.name }), el("span", { class: "hint", text: [rxDetail(m), `${md(m.visited_on)} ${m.hospital}`, range].filter(Boolean).join(" · ") }));
+  };
+  box.replaceChildren(el("h2", { text: "지금 먹는 약" }),
+    el("p", { class: "hint", text: "보호자가 확인한 복용 상태예요. 처방 일수 안인데 아직 확인하지 않은 약은 따로 보여 줘요." }),
+    ...kids.map((c) => el("div", { class: "card meds" },
+      kids.length > 1 || showChildTag() ? el("div", {}, childTag(c.id)) : null,
+      c.medications.taking.length ? el("h3", { text: "복용 중" }) : null,
+      ...c.medications.taking.map((m) => el("div", { class: "med" }, line(m),
+        el("div", { class: "med-btns" },
+          el("button", { type: "button", class: "secondary small", text: "다 먹었어요", onclick: () => setStatus(m, "finished", `${m.name}: 다 먹음으로 바꿨어요`) }),
+          el("button", { type: "button", class: "ghost small", text: "중단", onclick: () => setStatus(m, "stopped", `${m.name}: 중단으로 바꿨어요`) })))),
+      c.medications.to_check.length ? el("h3", { text: "복용 여부 확인 필요" }) : null,
+      ...c.medications.to_check.map((m) => el("div", { class: "med" }, line(m),
+        el("div", { class: "med-btns" },
+          el("button", { type: "button", class: "secondary small", text: "먹고 있어요", onclick: () => setStatus(m, "taking", `${m.name}: 복용 중으로 바꿨어요`) }),
+          el("button", { type: "button", class: "ghost small", text: "안 먹어요", onclick: () => setStatus(m, "stopped", `${m.name}: 중단으로 바꿨어요`) })))))));
 }
 
 function renderStats() {
@@ -387,7 +432,7 @@ function openEpisode(id = null, payment = null, childId = null) {
   const ep = id ? findEp(id) : null;
   const act = activeChildren(), cur = curSel();
   const cid = ep ? ep.child_id : childId || (cur !== "all" ? cur : act.length === 1 ? act[0].id : null);
-  epCtx = { id, payment, selected: new Set(ep ? ep.symptom_ids : []), childId: cid };
+  epCtx = { id, payment, selected: new Set(ep ? ep.symptom_ids : []), childId: cid, rid: newRid() };
   $("#epTitle").textContent = ep ? "아픔 기록 수정" : "새로 아프기 시작";
   $("#epSub").hidden = !payment;
   $("#epSub").textContent = payment ? `${payment.merchant} ${won(payment.amount)} (${md(payment.paid_on)}) 결제를 첫 방문으로 등록해요. 증상을 고르세요.` : "";
@@ -446,7 +491,7 @@ $("#fEpisode").addEventListener("submit", async (ev) => {
       if (end && lastV && end < lastV) { err.textContent = recoverBeforeVisit(lastV); return; }
       const body = { started_on: start, recovered_on: end || null, note: $("#epNote").value, symptom_ids: ids };
       if (epCtx.id) await api("PATCH", `/api/episodes/${epCtx.id}`, body);
-      else await api("POST", "/api/episodes", { ...body, child_id: epCtx.childId });
+      else await api("POST", "/api/episodes", { ...body, child_id: epCtx.childId, request_id: epCtx.rid });
       toast(epCtx.id ? "수정했어요" : "기록을 시작했어요. 병원에 가면 '병원 다녀왔어요'를 누르세요");
     }
     $("#dlgEpisode").close();
@@ -505,21 +550,80 @@ function drawReason() {
     type: "button", class: "chip", "aria-pressed": String(visitCtx.reason === k), text: t,
     onclick: () => { visitCtx.reason = visitCtx.reason === k ? null : k; drawReason(); } })));
 }
-function drawRx() {
-  $("#vRx").replaceChildren(...visitCtx.rx.map((r, i) => el("div", { class: "rx-row" },
-    el("input", { value: r.name, maxlength: "50", placeholder: "약 이름", "aria-label": "약 이름",
-      oninput: (e) => { r.name = e.target.value; } }),
-    el("input", { value: r.days, type: "number", inputmode: "numeric", min: "0", max: "365", placeholder: "일", "aria-label": "일수",
-      oninput: (e) => { r.days = e.target.value; } }),
-    (() => {
-      const s = el("select", { "aria-label": "약 효과", onchange: (e) => { r.effect = e.target.value; } },
-        Object.entries(EFFECT_LABEL).map(([k, t]) => el("option", { value: k, text: t === "모름" ? "효과 모름" : t })));
-      s.value = r.effect;
-      return s;
-    })(),
-    el("button", { class: "ghost", type: "button", text: "✕", "aria-label": "약 지우기",
-      onclick: () => { visitCtx.rx.splice(i, 1); drawRx(); } }))));
+const rxBlank = () => ({ name: "", dose: "", per_day: "", days: "", timing: "", effect: "unknown", status: "unknown", status_on: null });
+function rxSelect(label, map, value, onchange, fmt = (t) => t) {
+  const s = el("select", { "aria-label": label, onchange: (e) => onchange(e.target.value) },
+    Object.entries(map).map(([k, t]) => el("option", { value: k, text: fmt(t, k) })));
+  s.value = value;
+  return s;
 }
+const rxField = (label, input) => el("label", { class: "rx-field" }, el("span", { text: label }), input);
+function drawRx() {
+  $("#vRx").replaceChildren(...visitCtx.rx.map((r, i) => el("div", { class: "rx-item" + (r.fromText ? " from-text" : "") },
+    el("div", { class: "rx-row" },
+      el("input", { value: r.name, maxlength: "50", placeholder: "약 이름", "aria-label": "약 이름",
+        oninput: (e) => { r.name = e.target.value; r.fromText = false; } }),
+      el("button", { class: "ghost", type: "button", text: "✕", "aria-label": `${r.name || "약"} 지우기`,
+        onclick: () => { visitCtx.rx.splice(i, 1); drawRx(); } })),
+    r.fromText ? el("div", { class: "rx-flag", text: r.unsure ? "글자에서 읽음 · 약 이름을 꼭 확인해 주세요" : "글자에서 읽음 · 확인해 주세요" }) : null,
+    el("div", { class: "rx-row2" },
+      rxField("1회 양", el("input", { value: r.dose, maxlength: "20", placeholder: "예: 5mL",
+        oninput: (e) => { r.dose = e.target.value; } })),
+      rxField("하루 횟수", el("input", { value: r.per_day, type: "number", inputmode: "numeric", min: "1", max: "24", placeholder: "3",
+        oninput: (e) => { r.per_day = e.target.value; } })),
+      rxField("처방 일수", el("input", { value: r.days, type: "number", inputmode: "numeric", min: "0", max: "365", placeholder: "3",
+        oninput: (e) => { r.days = e.target.value; } })),
+      rxField("복용 시점", el("input", { value: r.timing, maxlength: "30", placeholder: "예: 식후",
+        oninput: (e) => { r.timing = e.target.value; } }))),
+    el("div", { class: "rx-row2 two" },
+      rxSelect("복용 상태", RX_STATUS_LABEL, r.status, (v) => { r.status = v; r.status_on = v === "unknown" ? null : todayStr(); }, (t, k) => k === "unknown" ? "복용 상태: 확인 전" : t),
+      rxSelect("약 효과", EFFECT_LABEL, r.effect, (v) => { r.effect = v; }, (t) => t === "모름" ? "효과 모름" : `효과: ${t}`)))));
+}
+
+/* 약 봉투 글자 붙여넣기 → 약 후보 (서버는 원문을 저장하지 않는다) */
+const rxKey = (n) => n.normalize("NFKC").replace(/[\s-]+/g, "").toLowerCase();
+function drawRxFound(cands) {
+  const box = $("#vRxFound");
+  if (!cands) { box.replaceChildren(); return; }
+  if (!cands.length) {
+    box.replaceChildren(el("p", { class: "hint", text: "약 이름을 찾지 못했어요. 약 이름이 보이게 다시 복사하거나, 아래 '+ 약 추가'로 직접 입력해 주세요." }));
+    return;
+  }
+  const have = new Set(visitCtx.rx.map((r) => rxKey(r.name)).filter(Boolean));
+  const boxes = cands.map((c) => {
+    const dup = have.has(rxKey(c.name));
+    const cb = el("input", { type: "checkbox", checked: !dup, disabled: dup, "aria-label": c.name });
+    return { c, cb, row: el("label", { class: "rx-cand" + (dup ? " dup" : "") }, cb,
+      el("span", {}, el("b", { text: c.name }), " ",
+        el("span", { class: "hint", text: rxDetail(c) || "복용량·횟수·일수를 직접 확인해 주세요" }),
+        dup ? el("span", { class: "badge", text: "이미 있음" }) : !c.known ? el("span", { class: "badge", text: "이름 확인" }) : null)) };
+  });
+  box.replaceChildren(
+    el("p", { class: "hint", text: `약 ${cands.length}개를 찾았어요. 사진과 비교해서 맞는 것만 골라 주세요.` }),
+    ...boxes.map((b) => b.row),
+    el("button", { type: "button", class: "secondary small", text: "고른 약 추가", onclick: () => {
+      const pick = boxes.filter((b) => b.cb.checked && !b.cb.disabled).map((b) => b.c);
+      if (!pick.length) { $("#vErr").textContent = "추가할 약을 골라 주세요"; return; }
+      for (const c of pick) visitCtx.rx.push({ ...rxBlank(), name: c.name, dose: c.dose || "", per_day: c.per_day ? String(c.per_day) : "",
+        days: c.days ? String(c.days) : "", timing: c.timing || "", fromText: true, unsure: !c.known });
+      drawRx(); drawRxFound(null);
+      $("#vRxPaste").open = false;
+      toast(`약 ${pick.length}개를 넣었어요. 확인하고 저장해 주세요`);
+    } }));
+}
+$("#vRxFind").addEventListener("click", async () => {
+  const ta = $("#vRxText"), text = ta.value;
+  $("#vErr").textContent = "";
+  if (!text.trim()) { $("#vErr").textContent = "약 봉투에서 복사한 글자를 붙여 넣어 주세요"; return; }
+  const btn = $("#vRxFind");
+  btn.disabled = true;
+  try {
+    const d = await api("POST", "/api/medicines/parse", { text });
+    ta.value = ""; // 원문(이름·조제번호 등)을 화면에 남기지 않는다
+    drawRxFound(d.candidates);
+  } catch (e) { $("#vErr").textContent = e.message; }
+  finally { btn.disabled = false; }
+});
 function drawVisitPhotos() {
   $("#vPhotos").replaceChildren(
     ...visitCtx.photoIds.map((id) => thumb(id, async () => {
@@ -558,7 +662,9 @@ function openVisit(episodeId, visit = null) {
   visitCtx = {
     id: visit ? visit.id : null, origDate: visit ? visit.visited_on : null, origEp: visit ? episodeId : null, status: visit ? visit.symptom_status : null,
     reason: visit ? visit.switch_reason : null, switchOn: false,
-    rx: visit ? visit.prescriptions.map((p) => ({ name: p.name, days: p.days === null ? "" : String(p.days), effect: p.effect })) : [],
+    rx: visit ? visit.prescriptions.map((p) => ({ ...rxBlank(), ...p, days: p.days === null ? "" : String(p.days),
+      per_day: p.per_day === null ? "" : String(p.per_day) })) : [],
+    rid: newRid(),
     photoIds: visit ? visit.photo_ids.slice() : [], pending: [], defaultHospital: "",
   };
   $("#vTitle").textContent = visit ? "방문 기록 수정" : "병원 다녀왔어요";
@@ -578,6 +684,7 @@ function openVisit(episodeId, visit = null) {
   $("#vSwitchNote").value = visit ? visit.switch_note : "";
   $("#vMore").open = !!(visit && (visit.cost !== null || visit.note));
   $("#vErr").textContent = "";
+  $("#vRxText").value = ""; $("#vRxPaste").open = false; drawRxFound(null);
   drawStatus(); drawRx(); drawVisitPhotos(); updateSwitch();
   if ($("#dlgDetail").open) $("#dlgDetail").close();
   $("#dlgVisit").showModal();
@@ -590,7 +697,7 @@ $("#vEpisode").addEventListener("change", () => {
 });
 for (const id of ["#vDate", "#vHospital"]) $(id).addEventListener("input", () => { $("#vErr").textContent = ""; updateSwitch(); });
 $("#vCost").addEventListener("input", () => { $("#vErr").textContent = ""; });
-$("#vRxAdd").addEventListener("click", () => { visitCtx.rx.push({ name: "", days: "", effect: "unknown" }); drawRx(); });
+$("#vRxAdd").addEventListener("click", () => { visitCtx.rx.push(rxBlank()); drawRx(); });
 for (const id of ["#vCam", "#vAlbum"]) {
   $(id).addEventListener("change", async (ev) => {
     const files = [...ev.target.files];
@@ -617,11 +724,15 @@ $("#fVisit").addEventListener("submit", async (ev) => {
     switch_reason: visitCtx.switchOn ? visitCtx.reason || null : null,
     switch_note: visitCtx.switchOn ? $("#vSwitchNote").value : "",
     prescriptions: visitCtx.rx.filter((r) => r.name.trim()).map((r) => ({
-      name: r.name.trim(), days: r.days === "" ? null : Math.floor(+r.days), effect: r.effect })),
+      name: r.name.trim(), days: r.days === "" ? null : Math.floor(+r.days), effect: r.effect,
+      dose: r.dose.trim(), per_day: r.per_day === "" ? null : Math.floor(+r.per_day), timing: r.timing.trim(),
+      status: r.status, status_on: r.status === "unknown" ? null : r.status_on || null })),
   };
   if (!body.episode_id) { err.textContent = "어떤 아픔인지 고르세요"; return; }
   if (!body.visited_on) { err.textContent = "날짜를 입력하세요"; return; }
   if (!body.hospital) { err.textContent = "병원 이름을 입력하세요"; return; }
+  const badRx = body.prescriptions.find((p) => p.per_day !== null && !(p.per_day >= 1 && p.per_day <= 24));
+  if (badRx) { err.textContent = `${badRx.name}: 하루 복용 횟수는 1~24 사이로 적어 주세요`; return; }
   const ep = findEp(body.episode_id);
   if (ep && body.visited_on < ep.started_on) { err.textContent = `첫 증상 날짜(${md(ep.started_on)})보다 빠른 날짜예요`; return; }
   const moved = !visitCtx.id || body.visited_on !== visitCtx.origDate || body.episode_id !== visitCtx.origEp;
@@ -634,7 +745,7 @@ $("#fVisit").addEventListener("submit", async (ev) => {
     let vid = visitCtx.id, msg;
     if (vid) { await api("PATCH", `/api/visits/${vid}`, body); msg = "수정했어요"; }
     else {
-      const r = await api("POST", "/api/visits", body);
+      const r = await api("POST", "/api/visits", { ...body, request_id: visitCtx.rid });
       vid = r.id;
       msg = `저장했어요 · 이번 아픔으로 병원 ${r.episode_visit_count}회째`;
     }
@@ -677,6 +788,31 @@ $("#fRecover").addEventListener("submit", async (ev) => {
 });
 $("#rDate").addEventListener("input", () => { $("#rErr").textContent = ""; });
 
+/* 이전 아픔과 비교 (같은 아이, 통계의 재발 간격과 같은 기준) */
+function renderCompare(box, ep) {
+  const c = ep.compare;
+  if (!c || c.status === "first") { box.replaceChildren(); return; }
+  if (c.status === "prev_ongoing") {
+    box.replaceChildren(el("h3", { text: "이전 아픔과 비교" }), el("p", { class: "hint", text: "앞선 아픔이 아직 '진행 중'이라 간격을 계산하지 않았어요. 나았다면 '다 나았어요'를 눌러 주세요." }));
+    return;
+  }
+  const p = c.prev, prevLabel = p.symptom_ids.map(symName).join("·") || "아픔";
+  const head = c.status === "ok"
+    ? `지난 아픔이 나은 뒤 ${c.gap_days}일 만에 다시 아팠어요 (${md(c.gap_from)} → ${md(c.gap_to)})`
+    : `이전 아픔(${md(p.recovered_on)} 회복) 기간과 겹쳐서 간격은 계산하지 않았어요`;
+  const row = (label, a, b) => el("tr", {}, el("th", { text: label }), el("td", { text: a }), el("td", { text: b }));
+  box.replaceChildren(el("h3", { text: "이전 아픔과 비교" }),
+    el("p", { class: c.status === "ok" ? "cmp-line" : "hint", text: head }),
+    el("table", { class: "cmp" },
+      el("thead", {}, el("tr", {}, el("th", { text: "" }), el("th", { text: "이전" }), el("th", { text: "이번" }))),
+      el("tbody", {},
+        row("증상", prevLabel, epLabel(ep)),
+        row("기간", `${md(p.started_on)} ~ ${md(p.recovered_on)}`, rangeText(ep)),
+        row("아픈 기간", `${p.days_sick}일`, `${ep.days_sick}일${ep.ongoing ? "째" : ""}`),
+        row("병원 방문", `${p.visit_count}회`, `${ep.visit_count}회${ep.ongoing ? " (진행 중)" : ""}`))),
+    el("button", { type: "button", class: "ghost small", text: "이전 아픔 열기", onclick: () => openDetail(p.id) }));
+}
+
 /* 상세 */
 let detailId = null;
 function flowLine(ep) {
@@ -709,11 +845,13 @@ function openDetail(id) {
   $("#dWarn").className = "warn-line" + (ep.warning ? "" : " soft");
   $("#dWarn").textContent = ep.warning_status ? warnText(ep) : "";
   $("#dFlow").textContent = flowLine(ep);
+  renderCompare($("#dCompare"), ep);
   $("#dRx").replaceChildren(...(ep.prescriptions.length ? [el("h3", { text: "처방받은 약" }),
     ...ep.prescriptions.map((p) => {
       const v = ep.visits.find((x) => x.id === p.visit_id);
       return el("div", { class: p.effect === "worked" ? "rx-ok" : p.effect === "not_worked" ? "rx-no" : "rx-list",
-        text: `${v ? md(v.visited_on) : ""} ${p.name}${p.days !== null ? ` ${p.days}일` : ""} · ${EFFECT_LABEL[p.effect]}` });
+        text: [`${v ? md(v.visited_on) : ""} ${p.name}`, rxDetail(p), `효과 ${EFFECT_LABEL[p.effect]}`,
+          p.status !== "unknown" ? RX_STATUS_LABEL[p.status] + (p.status_on ? `(${md(p.status_on)})` : "") : ""].filter(Boolean).join(" · ") });
     })] : []));
   const others = activeChildren().filter((c) => c.id !== ep.child_id);
   $("#dVisits").replaceChildren(...(ep.visits.length ? ep.visits.map((v, i) => {
@@ -758,12 +896,14 @@ $("#dDelete").addEventListener("click", async () => {
 });
 
 /* 다른 아이에게도 추가 */
+let copyRid = "";
 function openCopy(v, ep) {
+  copyRid = newRid();
   $("#cSub").textContent = `${md(v.visited_on)} ${v.hospital} 방문(날짜·병원·구분·진단·메모)을 복사해요. 비용·사진·약은 복사하지 않아요.`;
   $("#cList").replaceChildren(...activeChildren().filter((c) => c.id !== ep.child_id).map((c) => el("button", {
     type: "button", class: "chip", onclick: async () => {
       try {
-        const r = await api("POST", `/api/visits/${v.id}/copy`, { child_id: c.id });
+        const r = await api("POST", `/api/visits/${v.id}/copy`, { child_id: c.id, request_id: copyRid });
         $("#dlgCopy").close();
         toast(r.created_episode ? `${c.name}의 새 아픔으로 만들어 추가했어요` : `${c.name}의 진행 중인 아픔에 추가했어요`);
         await reload();
@@ -824,11 +964,13 @@ $("#btnLogout").addEventListener("click", () => {
   document.body.append(f); f.submit();
 });
 $("#btnSettings").addEventListener("click", () => { $("#setErr").textContent = ""; drawSettings(); $("#dlgSettings").showModal(); });
+let childRid = newRid();
 $("#btnAddChild").addEventListener("click", async () => {
   const name = $("#newChildName").value.trim();
   if (!name) { $("#setErr").textContent = "아이 이름을 입력하세요"; return; }
   try {
-    await api("POST", "/api/children", { name, birth_date: $("#newChildBirth").value || null, color: $("#newChildColor").value });
+    await api("POST", "/api/children", { name, birth_date: $("#newChildBirth").value || null, color: $("#newChildColor").value, request_id: childRid });
+    childRid = newRid();
     $("#newChildName").value = ""; $("#newChildBirth").value = ""; $("#setErr").textContent = "";
     await reload(); drawSettings(); toast("아이를 추가했어요");
   } catch (e) { $("#setErr").textContent = e.message; }

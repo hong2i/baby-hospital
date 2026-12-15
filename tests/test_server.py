@@ -324,7 +324,7 @@ class LoginTest(ApiBase):
         server.init_db()
         with self.db() as d:
             self.assertEqual(d.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0)
-            self.assertEqual(d.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(d.execute("PRAGMA user_version").fetchone()[0], server.SCHEMA_VERSION)
         self.assertEqual(len(list((server.DATA_DIR / "backups").glob("babycare-premigrate-*.db"))), 1)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)  # tearDown 용
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()

@@ -25,6 +25,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
@@ -64,7 +65,7 @@ PHOTO_SEM_WAIT = 5
 _tl = threading.local()  # 요청 스레드별: 커밋 뒤 지울 파일 / 실패 시 지울 파일
 PHOTO_GET_RX = re.compile(r"^/api/photos/(\d+)$")
 PHOTO_NAME_RX = re.compile(r"^[0-9a-f]{32}\.(jpg|png|webp)$")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 COOKIE = "bh_session"
 SESSION_RENEW_SEC = 86400  # 만료 연장·쿠키 재발급은 하루에 한 번만 (요청마다 DB 쓰기 방지)
 LOGIN_MAX_FAILS = 5
@@ -81,6 +82,10 @@ REASON_KO = {"no_effect": "약 안 들음", "no_improve": "호전 없음", "dist
 STATUSES = ("better", "same", "worse")
 SWITCH_REASONS = ("no_effect", "no_improve", "distance", "other")
 EFFECTS = ("worked", "not_worked", "unknown")
+RX_STATUSES = ("unknown", "taking", "finished", "stopped")
+RX_STATUS_KO = {"unknown": "확인 전", "taking": "복용 중", "finished": "다 먹음", "stopped": "중단"}
+REQUEST_ID_RX = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+REQUEST_KEEP_SEC = 30 * 86400
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 VISIT_KINDS = ("외래", "응급실", "입원")
 DEFAULT_SYMPTOMS = ["열", "기침", "콧물", "감기", "구토·설사", "귀 통증", "발진", "기타"]
@@ -235,7 +240,35 @@ MIGRATE_V2 = [
         last_seen INTEGER NOT NULL,
         expires_at INTEGER NOT NULL)""",
 ]
-MIGRATIONS = [MIGRATE_V1, MIGRATE_V2]  # MIGRATIONS[n] 이 user_version n -> n+1
+
+
+def _add_column(conn, table, col, ddl):
+    """이미 있으면 건너뛴다 (중간에 멈췄다 다시 도는 마이그레이션에도 안전)."""
+    if col not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
+def _migrate_v3(conn):
+    """처방 약: 1회 복용량·하루 횟수·복용 시점·실제 복용 상태(+상태를 정한 날).
+    저장 중복 방지: request_id 별로 처음 응답을 보관 (30일 뒤 정리)."""
+    _add_column(conn, "prescriptions", "dose", "TEXT NOT NULL DEFAULT ''")
+    _add_column(conn, "prescriptions", "per_day", "INTEGER CHECK (per_day IS NULL OR per_day BETWEEN 1 AND 24)")
+    _add_column(conn, "prescriptions", "timing", "TEXT NOT NULL DEFAULT ''")
+    _add_column(conn, "prescriptions", "status", "TEXT NOT NULL DEFAULT 'unknown' "
+                "CHECK (status IN ('unknown','taking','finished','stopped'))")
+    _add_column(conn, "prescriptions", "status_on", "TEXT")
+    conn.execute("""CREATE TABLE IF NOT EXISTS requests (
+        request_id TEXT PRIMARY KEY,
+        route TEXT NOT NULL,
+        checksum TEXT NOT NULL,
+        status INTEGER NOT NULL,
+        response TEXT NOT NULL,
+        created_at INTEGER NOT NULL)""")
+
+
+MIGRATE_V3 = [_migrate_v3]
+MIGRATIONS = [MIGRATE_V1, MIGRATE_V2, MIGRATE_V3]  # MIGRATIONS[n] 이 user_version n -> n+1
+# 항목은 SQL 문자열 또는 conn 을 받는 함수
 
 
 def migrate(conn) -> None:
@@ -260,7 +293,7 @@ def migrate(conn) -> None:
         try:
             for stmts in MIGRATIONS[cur:]:
                 for stmt in stmts:
-                    conn.execute(stmt)
+                    stmt(conn) if callable(stmt) else conn.execute(stmt)
             bad = conn.execute("PRAGMA foreign_key_check").fetchall()
             if bad:
                 for r in bad:
@@ -540,6 +573,59 @@ def child_summary(eps, symptom_names):
     }
 
 
+def compare_previous(eps):
+    """한 아이의 에피소드마다 '이전 아픔과 비교' 값을 붙인다 (ep["compare"]). 다른 아이는 섞지 않는다.
+
+    기준은 통계의 재발 간격(_gaps)과 같다: 이번 기록보다 먼저 시작한 기록 중 **가장 늦은 회복일**.
+    status  first        — 먼저 시작한 기록이 없음
+            prev_ongoing — 먼저 시작한 기록이 모두 아직 회복 전 → 간격을 만들지 않음
+            overlap      — 이번 첫 증상일 <= 가장 늦은 회복일 (같은 날 포함) → 간격을 만들지 않음
+            ok           — gap_days = 이번 첫 증상일 - 가장 늦은 회복일
+    prev 는 그 회복일을 가진 기록의 요약 (회복일이 같으면 나중에 시작한 기록)."""
+    ordered = sorted(eps, key=lambda e: (e["started_on"], e["id"]))
+    prev = None
+    for i, e in enumerate(ordered):
+        if i == 0:
+            cmp = {"status": "first"}
+        elif prev is None:
+            cmp = {"status": "prev_ongoing"}
+        else:
+            summary = {k: prev[k] for k in ("id", "started_on", "recovered_on", "days_sick", "visit_count",
+                                            "symptom_ids")}
+            if e["started_on"] <= prev["recovered_on"]:
+                cmp = {"status": "overlap", "prev": summary}
+            else:
+                cmp = {"status": "ok", "prev": summary, "gap_from": prev["recovered_on"], "gap_to": e["started_on"],
+                       "gap_days": (date.fromisoformat(e["started_on"])
+                                    - date.fromisoformat(prev["recovered_on"])).days}
+        e["compare"] = cmp
+        if e["recovered_on"] and (prev is None or e["recovered_on"] >= prev["recovered_on"]):
+            prev = e
+    return eps
+
+
+def medication_summary(eps, today_d):
+    """한 아이의 약 현황. taking: 보호자가 '복용 중'으로 정한 약.
+    to_check: 아직 '확인 전'인데 처방 일수 안에 있는 약 (방문일 + 일수 - 1 >= 오늘).
+    일수가 없는 약은 끝나는 날을 추정하지 않으므로 to_check 에 넣지 않는다."""
+    t = today_d.isoformat()
+    taking, to_check = [], []
+    for e in eps:
+        for v in e["visits"]:
+            for p in v["prescriptions"]:
+                end_on = ((date.fromisoformat(v["visited_on"]) + timedelta(days=p["days"] - 1)).isoformat()
+                          if p["days"] else None)
+                item = {**p, "visit_id": v["id"], "episode_id": e["id"], "visited_on": v["visited_on"],
+                        "hospital": v["hospital"], "end_on": end_on,
+                        "day_n": (today_d - date.fromisoformat(v["visited_on"])).days + 1}
+                if p["status"] == "taking":
+                    taking.append(item)
+                elif p["status"] == "unknown" and end_on and v["visited_on"] <= t <= end_on:
+                    to_check.append(item)
+    key = lambda x: (x["visited_on"], x["id"])
+    return {"taking": sorted(taking, key=key, reverse=True), "to_check": sorted(to_check, key=key, reverse=True)}
+
+
 def load_episodes(conn, today_d, settings):
     """모든 에피소드를 방문·처방·사진 id 와 계산값(days_sick 등)까지 채워 최신순으로 돌려준다."""
     eps = {}
@@ -555,8 +641,8 @@ def load_episodes(conn, today_d, settings):
         v = {**dict(r), "prescriptions": [], "photo_ids": []}
         vis[v["id"]] = v
         eps[v["episode_id"]]["visits"].append(v)
-    for r in conn.execute("SELECT id, visit_id, name, days, effect FROM prescriptions ORDER BY id"):
-        vis[r["visit_id"]]["prescriptions"].append({k: r[k] for k in ("id", "name", "days", "effect")})
+    for r in conn.execute(f"SELECT id, visit_id, {', '.join(RX_COLS)} FROM prescriptions ORDER BY id"):
+        vis[r["visit_id"]]["prescriptions"].append({k: r[k] for k in ("id", *RX_COLS)})
     for r in conn.execute("SELECT id, visit_id FROM photos ORDER BY id"):
         vis[r["visit_id"]]["photo_ids"].append(r["id"])
     for ep in eps.values():
@@ -613,7 +699,9 @@ def h_state(conn, body):
     children = _children(conn)
     for c in children:
         mine = [e for e in eps if e["child_id"] == c["id"]]
+        compare_previous(mine)
         c["summary"] = child_summary(mine, names)
+        c["medications"] = medication_summary(mine, today_d)
         c["hospitals"] = [r[0] for r in conn.execute(
             "SELECT v.hospital FROM visits v JOIN episodes e ON e.id = v.episode_id WHERE e.child_id = ? "
             "GROUP BY v.hospital ORDER BY MAX(v.visited_on) DESC, MAX(v.id) DESC LIMIT 30", (c["id"],))]
@@ -843,14 +931,56 @@ def _v_prescriptions(val):
         effect = p.get("effect") or "unknown"
         if effect not in EFFECTS:
             raise ApiError(400, "약 효과 값이 올바르지 않아요")
-        out.append((v_text(p.get("name"), "약 이름", 50, required=True), days, effect))
+        per_day = p.get("per_day")
+        if per_day in (None, ""):
+            per_day = None
+        elif isinstance(per_day, bool) or not isinstance(per_day, int) or not 1 <= per_day <= 24:
+            raise ApiError(400, "하루 복용 횟수는 1~24 숫자여야 해요")
+        status = p.get("status") or "unknown"
+        if status not in RX_STATUSES:
+            raise ApiError(400, "복용 상태 값이 올바르지 않아요")
+        out.append({
+            "name": v_text(p.get("name"), "약 이름", 50, required=True), "days": days, "effect": effect,
+            "dose": v_text(p.get("dose"), "1회 복용량", 20), "per_day": per_day,
+            "timing": v_text(p.get("timing"), "복용 시점", 30), "status": status,
+            "status_on": v_date(p.get("status_on"), "복용 상태 날짜", required=False),
+        })
     return out
+
+
+RX_COLS = ("name", "days", "effect", "dose", "per_day", "timing", "status", "status_on")
 
 
 def _save_prescriptions(conn, vid, items):
     conn.execute("DELETE FROM prescriptions WHERE visit_id = ?", (vid,))
-    conn.executemany("INSERT INTO prescriptions(visit_id, name, days, effect) VALUES (?, ?, ?, ?)",
-                     [(vid, *i) for i in items])
+    conn.executemany(f"INSERT INTO prescriptions(visit_id, {', '.join(RX_COLS)}) "
+                     f"VALUES (?, {', '.join('?' * len(RX_COLS))})",
+                     [(vid, *(i[c] for c in RX_COLS)) for i in items])
+
+
+def h_prescription_update(conn, body, pid):
+    """대시보드에서 바로 바꾸는 복용 상태(·효과). 방문 전체를 다시 저장하지 않는다."""
+    row = conn.execute("SELECT p.*, v.visited_on FROM prescriptions p JOIN visits v ON v.id = p.visit_id "
+                       "WHERE p.id = ?", (pid,)).fetchone()
+    if row is None:
+        raise ApiError(404, "해당 약 기록을 찾을 수 없어요. 화면을 새로 고쳐 주세요")
+    status = body.get("status", row["status"])
+    if status not in RX_STATUSES:
+        raise ApiError(400, "복용 상태 값이 올바르지 않아요")
+    effect = body.get("effect", row["effect"])
+    if effect not in EFFECTS:
+        raise ApiError(400, "약 효과 값이 올바르지 않아요")
+    if "status_on" in body:
+        status_on = v_date(body["status_on"], "복용 상태 날짜", required=False)
+    else:  # 상태를 바꾸면 오늘 날짜로 기록, 같으면 그대로
+        status_on = row["status_on"] if status == row["status"] else today().isoformat()
+    if status == "unknown":
+        status_on = None
+    if status_on and status_on < row["visited_on"]:
+        raise ApiError(400, f"{_md(row['visited_on'])} 방문에서 받은 약이에요. 그 이후 날짜를 골라 주세요")
+    conn.execute("UPDATE prescriptions SET status = ?, status_on = ?, effect = ? WHERE id = ?",
+                 (status, status_on, effect, pid))
+    return 200, {"id": pid, "status": status, "status_on": status_on, "effect": effect}
 
 
 def h_visit_create(conn, body):
@@ -984,6 +1114,134 @@ def h_photo_delete(conn, body, pid):
     conn.execute("DELETE FROM photos WHERE id = ?", (pid,))
     _defer_unlink([row[0]])
     return 200, {"deleted": pid}
+
+
+# ---------------------------------------------------------------- 약 봉투 글자 → 약 후보
+# 아이폰 '라이브 텍스트'로 복사한 약 봉투 글자를 받아 약 후보만 돌려준다.
+# 원문은 저장·로그하지 않는다. 개인정보가 들어 있을 만한 줄은 통째로 버린다.
+# 결과는 '후보'일 뿐이고, 사용자가 확인하고 방문을 저장해야 기록된다.
+RX_TEXT_MAX = 4000
+RX_FORMS = ("건조시럽", "시럽", "현탁액", "내용액", "점안액", "점이액", "점비액", "흡입액", "액",
+            "츄어블정", "츄정", "서방정", "필름코팅정", "정", "연질캡슐", "캡슐", "세립", "과립", "산",
+            "드롭스", "드롭", "연고", "크림", "겔", "로션", "좌약", "좌제", "패치", "패취", "트로키", "흡입제")
+# 약 이름처럼 끝나지만 약이 아닌 말
+RX_NOT_NAMES = {"금액", "총액", "잔액", "본인부담액", "부담액", "일정", "예정", "조정", "결정", "안정", "측정",
+                "과정", "인정", "지정", "규정", "계산", "생산", "재산", "용액", "수액", "혈액", "점액", "보관액",
+                "냉장보관", "흔들어서", "복용법", "주의사항"}
+# 이름이 목록에 있으면 '확인 필요' 표시를 하지 않는다 (목록에 없어도 후보는 만든다)
+RX_KNOWN = {"타이레놀", "어린이타이레놀", "챔프", "세토펜", "부루펜", "맥시부펜", "이부프로펜", "덱시부프로펜",
+            "아세트아미노펜", "코푸", "코대원", "코대원포르테", "시네츄라", "푸로스판", "뮤코펙트", "뮤테란",
+            "암브록솔", "아세틸시스테인", "레보투스", "오구멘틴", "오구멘틴듀오", "아목시실린", "아모크라",
+            "클래리스", "클래리스로마이신", "클라리스로마이신", "지스로맥스", "아지트로마이신", "세파클러",
+            "세프디니르", "세픽심", "페니라민", "지르텍", "세티리진", "씨잘", "레보세티리진", "알레그라",
+            "싱귤레어", "몬테루카스트", "슈다페드", "액티피드", "유시락스"}
+RX_PRIVATE = re.compile(
+    r"환자|성명|이름|생년|주민|보험|차트|등록번호|전화|연락처|주소|병원|의원|약국|의사|약사|조제|처방번호|교부|"
+    r"면허|발행|기관|보호자|님(?:\s|$|[,.)])|\d{6}\s*-\s*\d|\d{2,4}-\d{3,4}-\d{4}|\d[\d,]*\s*원(?!\w)")
+RX_PER_DAY = re.compile(r"(?:1\s*일|하루|일일)\s*(\d{1,2})\s*회|(?<![\d.])(\d{1,2})\s*회\s*(?:/\s*일|복용)?(?!\s*분)")
+RX_DAYS = re.compile(r"(?:총\s*)?(?<![\d.])(\d{1,3})\s*일\s*(?:분|간|치)?(?!\s*\d)")
+RX_DOSE = re.compile(r"(?<![\d.])(\d{1,4}(?:\.\d{1,2})?)\s*(ml|mL|ML|cc|CC|㎖|mg|MG|㎎|g|정|포|캡슐|방울|스푼)"
+                     r"(?![A-Za-z가-힣])")
+RX_TIMING = re.compile(r"(식전|식후|식간|취침\s*전|자기\s*전|필요\s*시|열\s*날\s*때|아플\s*때)(?:\s*(\d{1,2})\s*분)?")
+RX_NAME = re.compile(r"^\s*(?:[-•*·▶□■☐\d]+[.)]?\s+)?([가-힣A-Za-z][가-힣A-Za-z\s\-]{0,40}?)\s*"
+                     r"(?=$|[(\[\d|:,/\t]|\s\d|\s+(?:식전|식후|식간|취침|자기\s*전|필요|열\s*날|아플|하루|일일|총))")
+RX_DATE_LIKE = re.compile(r"\d{1,2}\s*월\s*\d{1,2}\s*일|\d{4}[./-]\d{1,2}[./-]\d{1,2}")
+
+
+def _rx_unit(u):
+    return {"ml": "mL", "ML": "mL", "mL": "mL", "cc": "mL", "CC": "mL", "㎖": "mL",
+            "mg": "mg", "MG": "mg", "㎎": "mg"}.get(u, u)
+
+
+def _rx_fields(line):
+    """한 줄에서 1회 복용량·하루 횟수·일수·복용 시점을 찾는다."""
+    out = {}
+    s = RX_DATE_LIKE.sub(" ", line)
+    m = RX_PER_DAY.search(s)
+    if m:
+        out["per_day"] = int(m.group(1) or m.group(2))
+        s = s[:m.start()] + " " + s[m.end():]  # '1일 3회'의 '1일'을 일수로 읽지 않도록
+    m = RX_DOSE.search(s)
+    if m:
+        out["dose"] = f"{m.group(1)}{_rx_unit(m.group(2))}"
+        s = s[:m.start()] + " " + s[m.end():]
+    m = RX_DAYS.search(s)
+    if m and 1 <= int(m.group(1)) <= 365:
+        out["days"] = int(m.group(1))
+    m = RX_TIMING.search(line)
+    if m:
+        t = re.sub(r"\s+", " ", m.group(1)).strip()
+        out["timing"] = t + (f" {m.group(2)}분" if m.group(2) else "")
+    if out.get("per_day") and not 1 <= out["per_day"] <= 24:
+        out.pop("per_day")
+    return out
+
+
+def _rx_name(line):
+    m = RX_NAME.match(line)
+    if not m:
+        return None, False
+    name = re.sub(r"\s+", " ", m.group(1)).strip(" -")
+    key = name.replace(" ", "")
+    if len(key) < 2 or key in RX_NOT_NAMES:
+        return None, False
+    base = key
+    for f in RX_FORMS:
+        if key.endswith(f) and len(key) > len(f):
+            base = key[: -len(f)]
+            break
+    known = key in RX_KNOWN or base in RX_KNOWN
+    has_form = base != key
+    if not known and not (has_form and len(key) >= 3):
+        return None, False
+    return name, known
+
+
+def parse_medicine_text(text):
+    """약 봉투에서 복사한 글자 → 약 후보 목록 (최대 20개). 원문 줄은 돌려주지 않는다."""
+    text = unicodedata.normalize("NFKC", text).replace("|", " ").replace("\t", " ")
+    cands, skipped = [], 0
+    last_line_had_name = False
+    for raw in text.splitlines()[:200]:
+        line = raw.strip()
+        if not line:
+            last_line_had_name = False
+            continue
+        if RX_PRIVATE.search(line):
+            skipped += 1
+            last_line_had_name = False
+            continue
+        name, known = _rx_name(line)
+        fields = _rx_fields(line)
+        if name:
+            key = name.replace(" ", "")
+            if any(c["name"].replace(" ", "") == key for c in cands):
+                last_line_had_name = False
+                continue
+            cands.append({"name": name[:50], "known": known, "dose": "", "per_day": None, "days": None,
+                          "timing": "", **fields})
+            last_line_had_name = True
+            if len(cands) >= 20:
+                break
+        elif fields and cands and last_line_had_name:
+            # 약 이름 다음 줄에 '1일 3회 3일분 식후 30분'처럼 따로 적힌 경우: 비어 있는 칸만 채운다
+            c = cands[-1]
+            for k, v in fields.items():
+                if not c.get(k):
+                    c[k] = v
+            last_line_had_name = False
+        else:
+            last_line_had_name = False
+    return {"candidates": cands, "skipped_private_lines": skipped}
+
+
+def h_medicines_parse(conn, body):
+    text = body.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ApiError(400, "약 봉투에서 복사한 글자를 붙여 넣어 주세요")
+    if len(text) > RX_TEXT_MAX:
+        raise ApiError(400, f"글자가 너무 길어요. 약이 적힌 부분만 {RX_TEXT_MAX}자 이하로 붙여 넣어 주세요")
+    return 200, parse_medicine_text(text)
 
 
 # ---------------------------------------------------------------- payment ingest
@@ -1136,9 +1394,13 @@ def export_csv(conn) -> bytes:
     w.writerow(["에피소드ID", "아이", "증상", "첫증상일", "회복일", "방문일", "병원", "구분", "진단", "본인부담금", "방문메모", "에피소드메모",
                 "증상변화", "처방약(효과)", "병원변경이유"])
     rx = {}
-    for r in conn.execute("SELECT visit_id, name, days, effect FROM prescriptions ORDER BY id"):
-        days = "" if r["days"] is None else f" {r['days']}일"
-        rx.setdefault(r["visit_id"], []).append(f"{r['name']}{days}({EFFECT_KO.get(r['effect'], r['effect'])})")
+    for r in conn.execute("SELECT visit_id, name, days, effect, dose, per_day, timing, status FROM prescriptions "
+                          "ORDER BY id"):
+        detail = " ".join(x for x in (r["dose"], f"하루 {r['per_day']}회" if r["per_day"] else "",
+                                      f"{r['days']}일" if r["days"] is not None else "", r["timing"]) if x)
+        tags = ", ".join(x for x in (EFFECT_KO.get(r["effect"], r["effect"]),
+                                     RX_STATUS_KO.get(r["status"]) if r["status"] != "unknown" else "") if x)
+        rx.setdefault(r["visit_id"], []).append(f"{r['name']}{' ' + detail if detail else ''}({tags})")
     rows = conn.execute("""
         SELECT e.id, c.name AS child_name, e.started_on, e.recovered_on, e.note AS enote,
                (SELECT GROUP_CONCAT(s.name, '/') FROM episode_symptoms es
@@ -1180,7 +1442,11 @@ ROUTES = [
     ("POST", re.compile(r"^/api/ingest/payment$"), h_ingest_payment),
     ("POST", re.compile(r"^/api/payments/(\d+)/link$"), h_payment_link),
     ("POST", re.compile(r"^/api/payments/(\d+)/ignore$"), h_payment_ignore),
+    ("PATCH", re.compile(r"^/api/prescriptions/(\d+)$"), h_prescription_update),
+    ("POST", re.compile(r"^/api/medicines/parse$"), h_medicines_parse),
 ]
+# request_id 를 받으면 같은 요청을 두 번 저장하지 않는 '새로 만들기' 요청들
+IDEMPOTENT = {h_child_create, h_episode_create, h_visit_create, h_visit_copy}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -1502,6 +1768,37 @@ class Handler(BaseHTTPRequestHandler):
         _unlink_photos(getattr(_tl, "after_commit", []))  # 커밋 뒤에만 옛 파일 삭제
         self._json(status, obj)
 
+    def _run_once(self, fn, args, body, rid, path):
+        """같은 request_id 로 다시 오면(대기실에서 저장 버튼 두 번, 연결 끊긴 뒤 재시도) 처음 응답을 그대로 돌려준다.
+        BEGIN IMMEDIATE 로 쓰기 잠금을 먼저 잡아서, 동시에 온 같은 요청도 한 번만 저장된다.
+        같은 request_id 인데 내용이 다르면 409."""
+        checksum = hashlib.sha256(json.dumps([path, body], sort_keys=True, ensure_ascii=False)
+                                  .encode("utf-8")).hexdigest()
+        with closing(connect()) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT checksum, status, response FROM requests WHERE request_id = ?",
+                                   (rid,)).fetchone()
+                if row is not None:
+                    conn.rollback()
+                    if row["checksum"] != checksum:
+                        raise ApiError(409, "이미 저장한 요청이에요. 화면을 새로 고쳐 저장됐는지 확인해 주세요")
+                    return self._send(row["status"], row["response"].encode("utf-8"),
+                                      "application/json; charset=utf-8", {"X-Replayed": "1"})
+                status, obj = fn(conn, body, *args)
+                now = int(time.time())
+                conn.execute("DELETE FROM requests WHERE created_at < ?", (now - REQUEST_KEEP_SEC,))
+                conn.execute("INSERT INTO requests(request_id, route, checksum, status, response, created_at) "
+                             "VALUES (?, ?, ?, ?, ?, ?)",
+                             (rid, path, checksum, status, json.dumps(obj, ensure_ascii=False), now))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                _unlink_photos(getattr(_tl, "on_fail", []))
+                raise
+        _unlink_photos(getattr(_tl, "after_commit", []))
+        self._json(status, obj)
+
     def _api(self, path):
         try:
             if path == "/api/export.csv":
@@ -1552,6 +1849,11 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._read_json()
             else:  # GET 은 쿼리스트링을 body 처럼 넘긴다
                 body = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            rid = body.pop("request_id", None) if self.command == "POST" else None
+            if rid is not None and fn in IDEMPOTENT:
+                if not isinstance(rid, str) or not REQUEST_ID_RX.match(rid):
+                    raise ApiError(400, "request_id 형식이 올바르지 않아요")
+                return self._run_once(fn, args, body, rid, path)
             self._run(fn, args, body)
         except ApiError as e:
             self._json(e.status, {"error": e.message})
