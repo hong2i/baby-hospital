@@ -208,3 +208,21 @@ label.filebtn{flex:1;display:flex;align-items:center;justify-content:center;marg
 .sym-edit label{margin:0;font-size:12px}
 .sym-edit .row-btns{grid-column:1 / -1;margin:0}
 [hidden]{display:none!important}
+.obs-lines{font-size:13px;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:var(--r);padding:6px 10px;margin:6px 0 8px;line-height:1.6}
+.obs-lines b{font-weight:600;color:var(--sub)}
+.sub-btns{margin-top:6px}
+.sub-btns button{flex:1}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.pick-group{margin:0 0 6px}
+.pick-title{display:block;font-size:12px;color:var(--sub);margin:2px 0 4px}
+#oMedPicks .chip{min-height:34px;padding:4px 12px;font-size:14px}
+.temp-chart{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:6px 8px;margin:4px 0 8px}
+.temp-chart svg{display:block}
+.chart-legend{display:flex;gap:14px;font-size:12px;color:var(--sub)}
+.chart-legend span{display:flex;align-items:center;gap:5px}
+.lg-temp{display:inline-block;width:12px;height:3px;background:var(--accent);border-radius:2px}
+.lg-med{display:inline-block;width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:8px solid #e0912f}
+.obs-list{border-top:1px solid var(--line);margin-bottom:8px}
+.obs-row{display:grid;grid-template-columns:86px minmax(0,1fr);gap:8px;width:100%;text-align:left;background:none;border:0;border-bottom:1px solid var(--line);border-radius:0;padding:8px 0;min-height:0;font-size:13px}
+.obs-row .when{color:var(--sub);font-variant-numeric:tabular-nums}
+#sumText{width:100%;min-height:300px;padding:10px;border:1px solid var(--line);border-radius:var(--r);background:var(--bg);color:var(--text);font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical;white-space:pre-wrap}

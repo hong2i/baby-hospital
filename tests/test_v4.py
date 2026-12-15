@@ -16,7 +16,7 @@ class MigrationV4Test(Base):
             c.commit()
         server.init_db()
         with self.db() as c:
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], server.SCHEMA_VERSION)
             rows = c.execute("SELECT symptom_type_id, added_on FROM episode_symptoms ORDER BY 1").fetchall()
             self.assertEqual([tuple(r) for r in rows], [(1, None), (2, None)])
         self.assertEqual(len(list((server.DATA_DIR / "backups").glob("babycare-premigrate-*.db"))), 1)

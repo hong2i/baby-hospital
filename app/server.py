@@ -65,7 +65,7 @@ PHOTO_SEM_WAIT = 5
 _tl = threading.local()  # 요청 스레드별: 커밋 뒤 지울 파일 / 실패 시 지울 파일
 PHOTO_GET_RX = re.compile(r"^/api/photos/(\d+)$")
 PHOTO_NAME_RX = re.compile(r"^[0-9a-f]{32}\.(jpg|png|webp)$")
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 COOKIE = "bh_session"
 SESSION_RENEW_SEC = 86400  # 만료 연장·쿠키 재발급은 하루에 한 번만 (요청마다 DB 쓰기 방지)
 LOGIN_MAX_FAILS = 5
@@ -86,6 +86,16 @@ RX_STATUSES = ("unknown", "taking", "finished", "stopped")
 RX_STATUS_KO = {"unknown": "확인 전", "taking": "복용 중", "finished": "다 먹음", "stopped": "중단"}
 REQUEST_ID_RX = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 REQUEST_KEEP_SEC = 30 * 86400
+OBS_CONDITION = ("good", "fair", "bad")
+OBS_INTAKE = ("good", "less", "poor")
+OBS_URINE = ("normal", "less")
+OBS_KO = {"good": "좋음", "fair": "보통", "bad": "나쁨"}
+INTAKE_KO = {"good": "잘 먹음", "less": "조금 먹음", "poor": "거의 못 먹음"}
+URINE_KO = {"normal": "소변 평소", "less": "소변 적음"}
+OBS_AT_RX = re.compile(r"^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):([0-5]\d)$")
+OBS_FUTURE_GRACE_MIN = 10  # 기기와 서버 시계 차이 허용
+DEFAULT_HOME_MEDS = ["해열제(아세트아미노펜)", "해열제(이부프로펜)"]  # 처음 한 번 보여 줄 상비약 (설정에서 바꿈)
+HOME_MEDS_MAX = 20
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 VISIT_KINDS = ("외래", "응급실", "입원")
 DEFAULT_SYMPTOMS = ["열", "기침", "콧물", "감기", "구토·설사", "귀 통증", "발진", "기타"]
@@ -277,7 +287,26 @@ def _migrate_v4(conn):
 
 
 MIGRATE_V4 = [_migrate_v4]
-MIGRATIONS = [MIGRATE_V1, MIGRATE_V2, MIGRATE_V3, MIGRATE_V4]  # MIGRATIONS[n] 이 user_version n -> n+1
+
+
+def _migrate_v5(conn):
+    """관찰 기록 (모두 선택 항목): 체온, 먹인 약, 전반 상태, 먹는 양, 소변, 메모. 시각은 현지 'YYYY-MM-DDTHH:MM'."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS observations (
+        id INTEGER PRIMARY KEY,
+        episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+        observed_at TEXT NOT NULL,
+        temp_c REAL CHECK (temp_c IS NULL OR temp_c BETWEEN 34 AND 43),
+        med TEXT NOT NULL DEFAULT '',
+        condition TEXT CHECK (condition IN ('good','fair','bad')),
+        intake TEXT CHECK (intake IN ('good','less','poor')),
+        urine TEXT CHECK (urine IN ('normal','less')),
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')))""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_observations_episode ON observations(episode_id, observed_at)")
+
+
+MIGRATE_V5 = [_migrate_v5]
+MIGRATIONS = [MIGRATE_V1, MIGRATE_V2, MIGRATE_V3, MIGRATE_V4, MIGRATE_V5]  # MIGRATIONS[n] 이 user_version n -> n+1
 # 항목은 SQL 문자열 또는 conn 을 받는 함수
 
 
@@ -600,6 +629,30 @@ def symptom_span(ep, sy, today_d):
     return sy
 
 
+def observation_summary(obs):
+    """관찰 기록 요약 (판단 없이 숫자만): 최고/마지막 체온, 날짜별 최고 체온, 마지막으로 먹인 약."""
+    temps = [o for o in obs if o["temp_c"] is not None]
+    daily = {}
+    for o in temps:
+        d = o["observed_at"][:10]
+        daily[d] = max(daily.get(d, o["temp_c"]), o["temp_c"])
+    meds = [o for o in obs if o["med"]]
+    last_by = {}
+    for o in meds:  # 약마다 마지막으로 먹인 시각 (쉼표로 여러 개 적은 경우 각각)
+        for part in (x.strip() for x in o["med"].split(",")):
+            if part:
+                last_by[part.replace(" ", "")] = {"med": part, "at": o["observed_at"]}
+    top = max(temps, key=lambda o: (o["temp_c"], o["observed_at"])) if temps else None
+    return {
+        "count": len(obs),
+        "temp_max": {"value": top["temp_c"], "at": top["observed_at"]} if top else None,
+        "temp_last": {"value": temps[-1]["temp_c"], "at": temps[-1]["observed_at"]} if temps else None,
+        "daily_max": [{"date": d, "max": daily[d]} for d in sorted(daily)],
+        "last_med": {"med": meds[-1]["med"], "at": meds[-1]["observed_at"]} if meds else None,
+        "last_meds": sorted(last_by.values(), key=lambda x: x["at"], reverse=True)[:4],
+    }
+
+
 def compare_previous(eps):
     """한 아이의 에피소드마다 '이전 아픔과 비교' 값을 붙인다 (ep["compare"]). 다른 아이는 섞지 않는다.
 
@@ -677,6 +730,12 @@ def load_episodes(conn, today_d, settings):
     for r in conn.execute("SELECT id, visit_id FROM photos ORDER BY id"):
         vis[r["visit_id"]]["photo_ids"].append(r["id"])
     for ep in eps.values():
+        ep["observations"] = []
+    for r in conn.execute("SELECT id, episode_id, observed_at, temp_c, med, condition, intake, urine, note "
+                          "FROM observations ORDER BY observed_at, id"):
+        if r["episode_id"] in eps:
+            eps[r["episode_id"]]["observations"].append(dict(r))
+    for ep in eps.values():
         vs = ep["visits"]
         ep["ongoing"] = ep["recovered_on"] is None
         ep["days_sick"] = days_sick(ep["started_on"], ep["recovered_on"], today_d)
@@ -689,6 +748,7 @@ def load_episodes(conn, today_d, settings):
         ep["warning_message"] = {"no_improve": WARN_MESSAGE, "no_record": NO_RECORD_MESSAGE}.get(ep["warning_status"])
         ep["prescriptions"] = [{**p, "visit_id": v["id"]} for v in vs for p in v["prescriptions"]]
         ep["photo_ids"] = [i for v in vs for i in v["photo_ids"]]
+        ep["obs_summary"] = observation_summary(ep["observations"])
     return sorted(eps.values(), key=lambda e: (e["started_on"], e["id"]), reverse=True)
 
 
@@ -749,12 +809,53 @@ def h_state(conn, body):
         p["suggestion"] = payment_suggestions(conn, p["paid_on"], children)
         pending.append(p)
     return 200, {"symptoms": symptoms, "children": children, "settings": settings, "episodes": eps,
+                 "home_meds": get_home_meds(conn), "recent_obs_meds": recent_obs_meds(conn),
                  "hospitals": hospitals, "pending_payments": pending, "server_today": today_d.isoformat(),
                  "ingest_enabled": bool(INGEST_TOKEN)}
 
 
 def h_settings_get(conn, body):
     return 200, get_settings(conn)
+
+
+def get_home_meds(conn):
+    """집에 있는 상비약 목록 (처방 없이 먹이는 약). 설정에 저장한 적이 없으면 기본 목록."""
+    row = conn.execute("SELECT value FROM settings WHERE key = 'home_meds'").fetchone()
+    if row is None:
+        return list(DEFAULT_HOME_MEDS)
+    try:
+        v = json.loads(row[0])
+        return [x for x in v if isinstance(x, str)][:HOME_MEDS_MAX] if isinstance(v, list) else []
+    except ValueError:
+        return []
+
+
+def h_home_meds_update(conn, body):
+    items = body.get("items")
+    if not isinstance(items, list) or len(items) > HOME_MEDS_MAX:
+        raise ApiError(400, f"상비약은 {HOME_MEDS_MAX}개까지 적을 수 있어요")
+    out = []
+    for x in items:
+        name = v_text(x, "상비약 이름", 30, required=True)
+        if name.replace(" ", "") not in {o.replace(" ", "") for o in out}:
+            out.append(name)
+    conn.execute("INSERT INTO settings(key, value) VALUES ('home_meds', ?) "
+                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (json.dumps(out, ensure_ascii=False),))
+    return 200, {"items": out}
+
+
+def recent_obs_meds(conn, limit=8):
+    """관찰 기록에 적은 약 중 최근 것 (쉼표로 나눠 한 가지씩)."""
+    seen, out = set(), []
+    for (m,) in conn.execute("SELECT med FROM observations WHERE med != '' ORDER BY observed_at DESC, id DESC LIMIT 200"):
+        for part in (x.strip() for x in m.split(",")):
+            k = part.replace(" ", "")
+            if part and k not in seen:
+                seen.add(k)
+                out.append(part)
+                if len(out) >= limit:
+                    return out
+    return out
 
 
 def h_settings_update(conn, body):
@@ -890,6 +991,96 @@ def h_episode_symptom_add(conn, body, eid):
     return 201, {"episode_id": eid, "symptom_id": sid, "added_on": None if added == ep["started_on"] else added}
 
 
+def _obs_fields(conn, body, ep, current=None):
+    cur = dict(current) if current else {}
+
+    def pick(k):
+        return body[k] if k in body else cur.get(k)
+    at = pick("observed_at")
+    m = OBS_AT_RX.match(at) if isinstance(at, str) else None
+    if not m:
+        raise ApiError(400, "기록 시각: 날짜와 시각을 골라 주세요")
+    try:
+        date.fromisoformat(m.group(1))
+    except ValueError:
+        raise ApiError(400, "기록 시각: 없는 날짜예요") from None
+    d = m.group(1)
+    if d < ep["started_on"]:
+        raise ApiError(400, f"첫 증상일은 {_md(ep['started_on'])}이에요. 그날 이후로 골라 주세요")
+    if ep["recovered_on"] and d > ep["recovered_on"]:
+        raise ApiError(400, f"{_md(ep['recovered_on'])}에 회복으로 기록돼 있어요. 회복일까지의 시각을 골라 주세요")
+    now = datetime.now(LOCAL_TZ).replace(tzinfo=None) + timedelta(minutes=OBS_FUTURE_GRACE_MIN)
+    if datetime.fromisoformat(at) > now:
+        raise ApiError(400, "앞으로의 시각은 고를 수 없어요")
+    t = pick("temp_c")
+    if t in (None, ""):
+        t = None
+    else:
+        if isinstance(t, bool) or not isinstance(t, (int, float)):
+            raise ApiError(400, "체온은 숫자로 적어 주세요 (예: 37.5)")
+        t = round(float(t), 1)
+        if not 34.0 <= t <= 43.0:
+            raise ApiError(400, "체온은 34.0~43.0℃ 사이로 적어 주세요")
+    f = {"observed_at": at, "temp_c": t, "med": v_text(pick("med"), "먹인 약", 50),
+         "condition": _opt_enum(pick("condition"), OBS_CONDITION, "전반 상태"),
+         "intake": _opt_enum(pick("intake"), OBS_INTAKE, "먹는 양"),
+         "urine": _opt_enum(pick("urine"), OBS_URINE, "소변"),
+         "note": v_text(pick("note"), "메모", 300)}
+    if f["temp_c"] is None and not any(f[k] for k in ("med", "condition", "intake", "urine", "note")):
+        raise ApiError(400, "체온, 먹인 약, 상태, 메모 중 하나는 적어 주세요")
+    return f
+
+
+OBS_COLS = ("observed_at", "temp_c", "med", "condition", "intake", "urine", "note")
+
+
+def h_observation_create(conn, body, eid):
+    ep = get_episode(conn, eid)
+    f = _obs_fields(conn, body, ep)
+    oid = conn.execute(f"INSERT INTO observations(episode_id, {', '.join(OBS_COLS)}) "
+                       f"VALUES (?, {', '.join('?' * len(OBS_COLS))})", (eid, *(f[c] for c in OBS_COLS))).lastrowid
+    return 201, {"id": oid, "episode_id": eid, **f}
+
+
+def _get_obs(conn, oid):
+    row = conn.execute("SELECT * FROM observations WHERE id = ?", (oid,)).fetchone()
+    if row is None:
+        raise ApiError(404, "해당 관찰 기록을 찾을 수 없어요")
+    return row
+
+
+def h_observation_update(conn, body, oid):
+    row = _get_obs(conn, oid)
+    f = _obs_fields(conn, body, get_episode(conn, row["episode_id"]), row)
+    conn.execute(f"UPDATE observations SET {', '.join(c + ' = ?' for c in OBS_COLS)} WHERE id = ?",
+                 (*(f[c] for c in OBS_COLS), oid))
+    return 200, {"id": oid, "episode_id": row["episode_id"], **f}
+
+
+def h_observation_delete(conn, body, oid):
+    _get_obs(conn, oid)
+    conn.execute("DELETE FROM observations WHERE id = ?", (oid,))
+    return 200, {"deleted": oid}
+
+
+def export_observations_csv(conn) -> bytes:
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["에피소드ID", "아이", "증상", "첫증상일", "회복일", "기록시각", "체온", "먹인약", "전반상태", "먹는양", "소변", "메모"])
+    for r in conn.execute("""
+            SELECT e.id, c.name AS child_name, e.started_on, e.recovered_on,
+                   (SELECT GROUP_CONCAT(s.name, '/') FROM episode_symptoms es
+                      JOIN symptom_types s ON s.id = es.symptom_type_id WHERE es.episode_id = e.id) AS symptoms,
+                   o.observed_at, o.temp_c, o.med, o.condition, o.intake, o.urine, o.note
+            FROM observations o JOIN episodes e ON e.id = o.episode_id LEFT JOIN children c ON c.id = e.child_id
+            ORDER BY o.observed_at, o.id"""):
+        w.writerow([r["id"], r["child_name"] or "", r["symptoms"] or "", r["started_on"], r["recovered_on"] or "",
+                    r["observed_at"].replace("T", " "), "" if r["temp_c"] is None else f"{r['temp_c']:.1f}",
+                    r["med"], OBS_KO.get(r["condition"], ""), INTAKE_KO.get(r["intake"], ""),
+                    URINE_KO.get(r["urine"], ""), r["note"]])
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
 def h_episode_symptom_update(conn, body, eid, sid):
     """증상 하나의 생긴 날 / 사라진 날을 고친다. body: {added_on?, resolved_on?} (null = 처음부터 / 계속)."""
     ep = get_episode(conn, eid)
@@ -959,6 +1150,12 @@ def h_episode_update(conn, body, eid):
                             "FROM episode_symptoms WHERE episode_id = ?", (eid,)).fetchone()[0]
     if "recovered_on" in body and recovered and sym_last and recovered < sym_last:
         raise ApiError(400, f"{_md(sym_last)}에 증상 기록이 있어요. 회복일은 그 이후여야 해요")
+    obs_first, obs_last = conn.execute("SELECT MIN(substr(observed_at, 1, 10)), MAX(substr(observed_at, 1, 10)) "
+                                       "FROM observations WHERE episode_id = ?", (eid,)).fetchone()
+    if "recovered_on" in body and recovered and obs_last and recovered < obs_last:
+        raise ApiError(400, f"{_md(obs_last)}에 체온·관찰 기록이 있어요. 회복일은 그 이후여야 해요")
+    if "started_on" in body and obs_first and obs_first < started:
+        raise ApiError(400, f"{_md(obs_first)}에 체온·관찰 기록이 있어요. 첫 증상 날짜는 그 이전이어야 해요")
     sym_first = conn.execute("SELECT MIN(added_on) FROM episode_symptoms WHERE episode_id = ? AND added_on IS NOT NULL",
                              (eid,)).fetchone()[0]
     if "started_on" in body and sym_first and sym_first < started:
@@ -1554,10 +1751,14 @@ ROUTES = [
     ("PATCH", re.compile(r"^/api/prescriptions/(\d+)$"), h_prescription_update),
     ("POST", re.compile(r"^/api/episodes/(\d+)/symptoms$"), h_episode_symptom_add),
     ("PATCH", re.compile(r"^/api/episodes/(\d+)/symptoms/(\d+)$"), h_episode_symptom_update),
+    ("POST", re.compile(r"^/api/episodes/(\d+)/observations$"), h_observation_create),
+    ("PATCH", re.compile(r"^/api/observations/(\d+)$"), h_observation_update),
+    ("DELETE", re.compile(r"^/api/observations/(\d+)$"), h_observation_delete),
+    ("PATCH", re.compile(r"^/api/home-meds$"), h_home_meds_update),
     ("POST", re.compile(r"^/api/medicines/parse$"), h_medicines_parse),
 ]
 # request_id 를 받으면 같은 요청을 두 번 저장하지 않는 '새로 만들기' 요청들
-IDEMPOTENT = {h_child_create, h_episode_create, h_visit_create, h_visit_copy}
+IDEMPOTENT = {h_child_create, h_episode_create, h_visit_create, h_visit_copy, h_observation_create}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -1918,6 +2119,15 @@ class Handler(BaseHTTPRequestHandler):
                 with closing(connect()) as conn:
                     data = export_csv(conn)
                 fname = f"babycare-{today().isoformat()}.csv"
+                return self._send(200, data, "text/csv; charset=utf-8",
+                                  {"Content-Disposition": f'attachment; filename="{fname}"'})
+
+            if path == "/api/export-observations.csv":
+                if self.command != "GET":
+                    raise ApiError(405, "허용되지 않는 요청이에요")
+                with closing(connect()) as conn:
+                    data = export_observations_csv(conn)
+                fname = f"babycare-observations-{today().isoformat()}.csv"
                 return self._send(200, data, "text/csv; charset=utf-8",
                                   {"Content-Disposition": f'attachment; filename="{fname}"'})
 

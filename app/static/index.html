@@ -60,7 +60,7 @@
     <div id="timeline"></div>
   </section>
 
-  <p class="foot"><a href="/api/export.csv">CSV로 내보내기</a></p>
+  <p class="foot"><a href="/api/export.csv">방문 기록 CSV</a> · <a href="/api/export-observations.csv">관찰 기록 CSV</a></p>
 </main>
 
 <!-- 새 아픔 / 아픔 수정 -->
@@ -175,6 +175,51 @@
   </form>
 </dialog>
 
+<!-- 체온·관찰 기록 (모두 선택) -->
+<dialog id="dlgObs">
+  <form id="fObs" novalidate>
+    <h2 id="oTitle">체온·관찰 기록</h2>
+    <p id="oSub" class="sub"></p>
+    <div class="two-col">
+      <div><label for="oDate">날짜</label><input type="date" id="oDate"></div>
+      <div><label for="oTime">시각</label><input type="time" id="oTime"></div>
+    </div>
+    <label for="oTemp">체온 (℃) <span class="muted">(선택)</span></label>
+    <input id="oTemp" inputmode="decimal" placeholder="37.5" autocomplete="off">
+    <label for="oMed">먹인 약 <span class="muted">(선택 · 눌러서 고르기)</span></label>
+    <div id="oMedPicks"></div>
+    <input id="oMed" maxlength="50" placeholder="직접 적기 (예: 해열제 5mL)" autocomplete="off">
+    <details id="oMore">
+      <summary>상태·먹는 양·소변·메모 더 적기</summary>
+      <label>전반 상태</label><div id="oCond" class="chips"></div>
+      <label>먹는 양</label><div id="oIntake" class="chips"></div>
+      <label>소변</label><div id="oUrine" class="chips"></div>
+      <label for="oNote">메모</label>
+      <input id="oNote" maxlength="300" placeholder="밤에 기침이 심해 깸">
+    </details>
+    <p class="err" id="oErr" role="alert"></p>
+    <div class="actions">
+      <button type="button" id="oDel" class="danger" hidden>삭제</button>
+      <button type="button" class="secondary" data-close>취소</button>
+      <button type="submit" class="primary" id="oSave">저장</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 의사에게 보여 줄 요약 -->
+<dialog id="dlgSummary">
+  <div class="dlg-body">
+    <h2>의사에게 보여 줄 요약</h2>
+    <p class="sub">진료실에서 이 화면을 보여 주거나, 복사해서 메신저·메모에 붙여 넣으세요.</p>
+    <textarea id="sumText" readonly rows="16" aria-label="요약 내용"></textarea>
+    <p class="hint" id="sumMsg" role="status"></p>
+    <div class="actions">
+      <button type="button" id="sumCopy" class="primary">복사</button>
+      <button type="button" class="secondary" data-close>닫기</button>
+    </div>
+  </div>
+</dialog>
+
 <!-- 다 나았어요 -->
 <dialog id="dlgRecover">
   <form id="fRecover" novalidate>
@@ -198,6 +243,7 @@
     <p id="dWarn" class="warn-line" hidden></p>
     <div id="dFlow" class="flow"></div>
     <div id="dSymTrack"></div>
+    <div id="dObs"></div>
     <div id="dCompare"></div>
     <div id="dRx"></div>
     <h3>방문 기록</h3>
@@ -211,6 +257,7 @@
       <button type="button" id="dAddVisit" class="primary">병원 방문 추가</button>
       <button type="button" id="dRecover" class="secondary">다 나았어요</button>
       <button type="button" id="dEdit" class="secondary">수정</button>
+      <button type="button" id="dSummary" class="secondary">의사에게 보여 줄 요약</button>
       <button type="button" id="dDelete" class="danger">삭제</button>
       <button type="button" class="secondary" data-close>닫기</button>
     </div>
@@ -255,6 +302,13 @@
       <input id="newChildColor" type="color" aria-label="색">
       <input id="newChildBirth" type="date" aria-label="생년월일">
       <div class="btns"><button type="button" id="btnAddChild" class="secondary small">추가</button></div>
+    </div>
+    <h3>집에 있는 상비약</h3>
+    <p class="sub">해열제처럼 처방 없이 먹이는 약을 적어 두면, 체온·관찰 기록에서 바로 고를 수 있어요. 예: 챔프시럽 5mL</p>
+    <div id="homeMeds"></div>
+    <div class="inline">
+      <input id="homeMedNew" maxlength="30" placeholder="약 이름과 양 (예: 부루펜시럽 5mL)" aria-label="상비약 이름">
+      <button type="button" id="homeMedAdd" class="secondary">추가</button>
     </div>
     <h3>호전 확인 안내 기준</h3>
     <p class="sub">진행 중인 아픔이 아래 중 하나에 해당하고, 가장 최근에 기록한 증상 변화가 '나아짐'이 아니면 맨 위에 안내가 떠요.</p>

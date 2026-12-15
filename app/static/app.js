@@ -16,6 +16,25 @@ function newRid() {
   crypto.getRandomValues(a);
   return [...a].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+/* 현지 시각 'YYYY-MM-DDTHH:MM' */
+function nowLocal() {
+  const d = new Date();
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 16);
+}
+const atText = (at) => { const d = at.slice(0, 10); return `${d === todayStr() ? "오늘" : md(d)} ${at.slice(11, 16)}`; };
+function ago(at) {
+  const mins = Math.round((new Date() - new Date(at + ":00")) / 60000); // 기기 현지 시각 기준
+  if (mins < 1) return "방금";
+  if (mins < 60) return `${mins}분 전`;
+  const h = Math.floor(mins / 60), m = mins % 60;
+  if (h < 24) return m ? `${h}시간 ${m}분 전` : `${h}시간 전`;
+  return `${Math.floor(h / 24)}일 전`;
+}
+const CONDITION_LABEL = { good: "좋음", fair: "보통", bad: "나쁨" };
+const INTAKE_LABEL = { good: "잘 먹음", less: "조금 먹음", poor: "거의 못 먹음" };
+const URINE_LABEL = { normal: "평소", less: "적음" };
+const tempText = (t) => `${Number(t).toFixed(1)}℃`;
 const rxDetail = (p) => [p.dose, p.per_day ? `하루 ${p.per_day}회` : "", p.days ? `${p.days}일` : "", p.timing]
   .filter(Boolean).join(" · ");
 
@@ -187,11 +206,14 @@ function renderOngoing() {
         (last ? ` · 마지막 방문 ${md(last.visited_on)}` : "") }),
       ep.compare && ep.compare.status === "ok"
         ? el("div", { class: "cmp-line", text: `지난 아픔이 나은 뒤 ${ep.compare.gap_days}일 만에 다시 아팠어요 (${md(ep.compare.gap_from)} → ${md(ep.compare.gap_to)})` }) : null,
+      obsLines(ep),
       ep.warning_status ? el("div", { class: "warn-line" + (ep.warning ? "" : " soft"), text: ep.warning ? "호전 기록 없음" : ep.warning_message }) : null,
       el("div", { class: "row-btns" },
         el("button", { class: "primary", type: "button", text: "병원 다녀왔어요", onclick: () => openVisit(ep.id) }),
         el("button", { class: "secondary", type: "button", text: "다 나았어요", onclick: () => openRecover(ep.id) })),
-      el("button", { class: "ghost small", type: "button", text: "자세히 보기", onclick: () => openDetail(ep.id) })));
+      el("div", { class: "row-btns sub-btns" },
+        el("button", { class: "secondary small", type: "button", text: "+ 체온·관찰 기록", onclick: () => openObs(ep.id) }),
+        el("button", { class: "ghost small", type: "button", text: "자세히 보기", onclick: () => openDetail(ep.id) }))));
   }
 }
 
@@ -864,6 +886,221 @@ function renderCompare(box, ep) {
     el("button", { type: "button", class: "ghost small", text: "이전 아픔 열기", onclick: () => openDetail(p.id) }));
 }
 
+/* 진행 중 카드의 관찰 요약 (판단 없이 숫자와 시간만) */
+function obsLines(ep) {
+  const o = ep.obs_summary;
+  if (!o || !o.count) return null;
+  return el("div", { class: "obs-lines" },
+    o.temp_max ? el("div", {}, el("b", { text: "체온 " }),
+      `최고 ${tempText(o.temp_max.value)}(${atText(o.temp_max.at)}) · 마지막 ${tempText(o.temp_last.value)}(${atText(o.temp_last.at)})`) : null,
+    o.last_meds && o.last_meds.length ? el("div", {}, el("b", { text: "마지막 약 " }),
+      o.last_meds.map((m) => `${m.med} ${ago(m.at)}`).join(" · ")) : null);
+}
+
+/* ---------- 체온·관찰 기록 ---------- */
+let obsCtx = { epId: null, id: null, cond: null, intake: null, urine: null, rid: "" };
+function drawObsChips(boxSel, labels, key) {
+  $(boxSel).replaceChildren(...Object.entries(labels).map(([k, t]) => el("button", { type: "button", class: "chip",
+    "aria-pressed": String(obsCtx[key] === k), text: t,
+    onclick: () => { obsCtx[key] = obsCtx[key] === k ? null : k; $("#oErr").textContent = ""; drawObsChips(boxSel, labels, key); } })));
+}
+const medParts = () => $("#oMed").value.split(",").map((x) => x.trim()).filter(Boolean);
+const medKey = (x) => x.replace(/\s+/g, "");
+function drawMedPicks() {
+  const ep = findEp(obsCtx.epId);
+  const now = new Set(medParts().map(medKey));
+  const rx = [];
+  const seen = new Set();
+  for (const v of (ep ? ep.visits : []).slice().reverse())
+    for (const p of v.prescriptions) {
+      if (p.status === "finished" || p.status === "stopped") continue;
+      const label = [p.name, p.dose].filter(Boolean).join(" ");
+      if (!seen.has(medKey(label))) { seen.add(medKey(label)); rx.push(label); }
+    }
+  const home = (S.home_meds || []).filter((x) => !seen.has(medKey(x)));
+  home.forEach((x) => seen.add(medKey(x)));
+  const recent = (S.recent_obs_meds || []).filter((x) => !seen.has(medKey(x))).slice(0, 6);
+  const group = (title, list) => list.length ? el("div", { class: "pick-group" }, el("span", { class: "pick-title", text: title }),
+    el("div", { class: "chips" }, list.map((x) => el("button", { type: "button", class: "chip", "aria-pressed": String(now.has(medKey(x))), text: x,
+      onclick: () => {
+        const parts = medParts();
+        const i = parts.findIndex((p) => medKey(p) === medKey(x));
+        if (i >= 0) parts.splice(i, 1); else parts.push(x);
+        $("#oMed").value = parts.join(", "); $("#oErr").textContent = ""; drawMedPicks();
+      } })))) : null;
+  $("#oMedPicks").replaceChildren(...[group("이번 처방 약", rx), group("집에 있는 상비약", home), group("최근에 적은 약", recent)].filter(Boolean));
+  if (!rx.length && !home.length && !recent.length)
+    $("#oMedPicks").replaceChildren(el("p", { class: "hint", text: "⚙ 설정에서 집에 있는 상비약(해열제 등)을 등록해 두면 여기서 바로 고를 수 있어요." }));
+}
+function openObs(epId, ob = null) {
+  const ep = findEp(epId);
+  if (!ep) return;
+  obsCtx = { epId, id: ob ? ob.id : null, cond: ob ? ob.condition : null, intake: ob ? ob.intake : null,
+    urine: ob ? ob.urine : null, rid: newRid() };
+  $("#oTitle").textContent = ob ? "체온·관찰 기록 수정" : "체온·관찰 기록";
+  $("#oSub").replaceChildren(...[childTag(ep.child_id), ` ${epLabel(ep)} · ${md(ep.started_on)}부터 ${ep.days_sick}일째`].filter(Boolean));
+  let at = ob ? ob.observed_at : nowLocal();
+  if (!ob && ep.recovered_on && at.slice(0, 10) > ep.recovered_on) at = `${ep.recovered_on}T12:00`;
+  $("#oDate").value = at.slice(0, 10); $("#oTime").value = at.slice(11, 16);
+  $("#oDate").min = ep.started_on; $("#oDate").max = ep.recovered_on || todayStr();
+  $("#oTemp").value = ob && ob.temp_c !== null ? Number(ob.temp_c).toFixed(1) : "";
+  $("#oMed").value = ob ? ob.med : "";
+  $("#oNote").value = ob ? ob.note : "";
+  $("#oMore").open = !!(ob && (ob.condition || ob.intake || ob.urine || ob.note));
+  $("#oDel").hidden = !ob;
+  $("#oErr").textContent = "";
+  drawObsChips("#oCond", CONDITION_LABEL, "cond"); drawObsChips("#oIntake", INTAKE_LABEL, "intake"); drawObsChips("#oUrine", URINE_LABEL, "urine");
+  drawMedPicks();
+  if ($("#dlgDetail").open) $("#dlgDetail").close();
+  $("#dlgObs").showModal();
+  if (!ob) $("#oTemp").focus();
+}
+$("#oMed").addEventListener("input", () => { $("#oErr").textContent = ""; drawMedPicks(); });
+for (const id of ["#oDate", "#oTime", "#oTemp", "#oNote"]) $(id).addEventListener("input", () => { $("#oErr").textContent = ""; });
+$("#fObs").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const err = $("#oErr"), ep = findEp(obsCtx.epId);
+  const d = $("#oDate").value, t = $("#oTime").value;
+  if (!d || !t) { err.textContent = "날짜와 시각을 골라 주세요"; return; }
+  const tv = $("#oTemp").value.trim().replace(",", ".");
+  const temp = tv === "" ? null : Number(tv);
+  if (temp !== null && !(temp >= 34 && temp <= 43)) { err.textContent = "체온은 34.0~43.0℃ 사이로 적어 주세요 (예: 37.5)"; return; }
+  const body = { observed_at: `${d}T${t}`, temp_c: temp, med: medParts().join(", "), condition: obsCtx.cond,
+    intake: obsCtx.intake, urine: obsCtx.urine, note: $("#oNote").value.trim() };
+  if (body.temp_c === null && !body.med && !body.condition && !body.intake && !body.urine && !body.note) {
+    err.textContent = "체온, 먹인 약, 상태, 메모 중 하나는 적어 주세요"; return;
+  }
+  if (d < ep.started_on) { err.textContent = `첫 증상일(${md(ep.started_on)}) 이후로 골라 주세요`; return; }
+  if (body.med.length > 50) { err.textContent = "먹인 약은 50자 이하로 적어 주세요"; return; }
+  const btn = $("#oSave"); btn.disabled = true;
+  try {
+    if (obsCtx.id) await api("PATCH", `/api/observations/${obsCtx.id}`, body);
+    else await api("POST", `/api/episodes/${ep.id}/observations`, { ...body, request_id: obsCtx.rid });
+    $("#dlgObs").close();
+    toast(temp !== null ? `${tempText(temp)} 기록했어요` : "기록했어요");
+    await reload();
+  } catch (e) { err.textContent = e.message; }
+  finally { btn.disabled = false; }
+});
+$("#oDel").addEventListener("click", async () => {
+  if (!obsCtx.id || !confirm("이 관찰 기록을 지울까요?")) return;
+  try { await api("DELETE", `/api/observations/${obsCtx.id}`); $("#dlgObs").close(); toast("지웠어요"); await reload(); openDetail(obsCtx.epId); }
+  catch (e) { $("#oErr").textContent = e.message; }
+});
+
+/* 체온 그래프 (SVG, 판단 없이 값만). x = 첫 증상일 0시 ~ 회복일 24시(진행 중이면 지금) */
+const SVGNS = "http://www.w3.org/2000/svg";
+function svg(tag, attrs = {}, ...kids) {
+  const n = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) if (v !== null && v !== undefined) n.setAttribute(k, v);
+  for (const c of kids.flat()) if (c) n.append(c);
+  return n;
+}
+function tempChart(ep) {
+  const pts = ep.observations.filter((o) => o.temp_c !== null);
+  const meds = ep.observations.filter((o) => o.med);
+  if (!pts.length && !meds.length) return null;
+  const W = 340, H = 150, L = 34, R = 8, T = 10, B = 24;
+  const t0 = new Date(ep.started_on + "T00:00:00").getTime();
+  const t1 = ep.recovered_on ? new Date(ep.recovered_on + "T00:00:00").getTime() + 864e5 : Math.max(Date.now(), t0 + 864e5);
+  const temps = pts.map((o) => o.temp_c);
+  const lo = Math.min(36, ...temps.map((t) => Math.floor(t - 0.3))), hi = Math.max(39, ...temps.map((t) => Math.ceil(t + 0.3)));
+  const x = (at) => L + ((new Date(at + ":00").getTime() - t0) / (t1 - t0)) * (W - L - R);
+  const y = (t) => T + (1 - (t - lo) / (hi - lo)) * (H - T - B);
+  const css = getComputedStyle(document.documentElement);
+  const c = (v) => css.getPropertyValue(v).trim() || "#888";
+  const g = [];
+  for (let t = lo; t <= hi; t++) {
+    g.push(svg("line", { x1: L, x2: W - R, y1: y(t), y2: y(t), stroke: c("--line"), "stroke-width": 1 }));
+    g.push(svg("text", { x: L - 4, y: y(t) + 4, "text-anchor": "end", "font-size": 10, fill: c("--sub") }, document.createTextNode(`${t}℃`)));
+  }
+  const days = Math.round((t1 - t0) / 864e5);
+  const step = Math.max(1, Math.ceil(days / 7));
+  for (let i = 0; i < days; i += step) {
+    const xx = L + (i / days) * (W - L - R);
+    g.push(svg("text", { x: xx + 2, y: H - 8, "font-size": 10, fill: c("--sub") }, document.createTextNode(`${i + 1}일`)));
+  }
+  const line = pts.length > 1 ? svg("polyline", { points: pts.map((o) => `${x(o.observed_at)},${y(o.temp_c)}`).join(" "),
+    fill: "none", stroke: c("--accent"), "stroke-width": 2, "stroke-linejoin": "round" }) : null;
+  const dots = pts.map((o) => svg("circle", { cx: x(o.observed_at), cy: y(o.temp_c), r: 3.5, fill: c("--accent") },
+    svg("title", {}, document.createTextNode(`${atText(o.observed_at)} ${tempText(o.temp_c)}`))));
+  const medMarks = meds.map((o) => svg("path", { d: `M${x(o.observed_at)} ${H - B + 2} l-4 7 h8 z`, fill: "#e0912f" },
+    svg("title", {}, document.createTextNode(`${atText(o.observed_at)} ${o.med}`))));
+  const top = pts.length ? pts.reduce((a, b) => (b.temp_c > a.temp_c ? b : a)) : null;
+  const topLabel = top ? svg("text", { x: Math.min(x(top.observed_at), W - R - 30), y: y(top.temp_c) - 6, "font-size": 10, fill: c("--text") },
+    document.createTextNode(tempText(top.temp_c))) : null;
+  return el("div", { class: "temp-chart" },
+    svg("svg", { viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img",
+      "aria-label": `체온 기록 ${pts.length}개${top ? `, 최고 ${tempText(top.temp_c)}` : ""}, 약 ${meds.length}번` }, g, line, dots, medMarks, topLabel),
+    el("div", { class: "chart-legend" }, el("span", {}, el("i", { class: "lg-temp" }), "체온"), el("span", {}, el("i", { class: "lg-med" }), "먹인 약")));
+}
+function renderObs(box, ep) {
+  const list = ep.observations.slice().reverse();
+  const tags = (o) => [o.temp_c !== null ? tempText(o.temp_c) : "", o.med ? `약: ${o.med}` : "",
+    o.condition ? `상태 ${CONDITION_LABEL[o.condition]}` : "", o.intake ? INTAKE_LABEL[o.intake] : "",
+    o.urine ? `소변 ${URINE_LABEL[o.urine]}` : "", o.note].filter(Boolean).join(" · ");
+  box.replaceChildren(...[el("h3", { text: "체온·관찰 기록" }),
+    list.length ? tempChart(ep) : el("p", { class: "hint", text: "체온, 먹인 약, 먹는 양 같은 걸 시간과 함께 남기면 경과를 비교하기 쉬워요. 모두 선택 사항이에요." }),
+    list.length ? el("div", { class: "obs-list" }, list.slice(0, 30).map((o) => el("button", { type: "button", class: "obs-row",
+      onclick: () => openObs(ep.id, o), "aria-label": `${atText(o.observed_at)} 기록 수정` },
+      el("span", { class: "when", text: atText(o.observed_at) }), el("span", { text: tags(o) })))) : null,
+    list.length > 30 ? el("p", { class: "hint", text: `최근 30개만 보여요. 전체는 '관찰 기록 CSV'로 내려받을 수 있어요.` }) : null,
+    el("button", { type: "button", class: "secondary small", text: "+ 체온·관찰 기록", onclick: () => openObs(ep.id) })].filter(Boolean));
+}
+
+/* 의사에게 보여 줄 요약 (화면에 띄우거나 복사) */
+function doctorSummary(ep) {
+  const lines = [];
+  lines.push(`[${childName(ep.child_id)}] ${epLabel(ep)} — ${md(ep.started_on)}부터 ${ep.days_sick}일${ep.ongoing ? "째 (진행 중)" : ` (${md(ep.recovered_on)} 회복)`}`);
+  lines.push("", "■ 증상 경과");
+  for (const sy of ep.symptoms || []) {
+    const st = sy.added_on ? `${sy.start_day}일째(${md(sy.from)})부터` : "처음부터";
+    const en = sy.resolved_on ? `${md(sy.resolved_on)}까지 ${sy.days}일` : sy.ongoing ? "지금까지 계속" : `회복까지 ${sy.days}일`;
+    lines.push(`- ${symName(sy.id)}: ${st}, ${en}`);
+  }
+  const o = ep.obs_summary || {};
+  if (o.daily_max && o.daily_max.length) {
+    lines.push("", "■ 날짜별 최고 체온");
+    lines.push(o.daily_max.map((d) => `${md(d.date)}(${dayDiff(ep.started_on, d.date) + 1}일째) ${tempText(d.max)}`).join(" / "));
+  }
+  if (ep.visits.length) {
+    lines.push("", "■ 병원 방문");
+    for (const v of ep.visits) lines.push(`- ${md(v.visited_on)} ${v.hospital}${v.kind !== "외래" ? `(${v.kind})` : ""}` +
+      [v.diagnosis ? ` 진단: ${v.diagnosis}` : "", v.symptom_status ? ` / 다녀온 뒤 ${STATUS_LABEL[v.symptom_status]}` : ""].join(""));
+  }
+  if (ep.prescriptions.length) {
+    lines.push("", "■ 처방 약");
+    for (const p of ep.prescriptions) {
+      const v = ep.visits.find((x) => x.id === p.visit_id);
+      lines.push(`- ${v ? md(v.visited_on) + " " : ""}${p.name}${rxDetail(p) ? ` (${rxDetail(p)})` : ""}` +
+        `${p.effect !== "unknown" ? ` · 효과 ${EFFECT_LABEL[p.effect]}` : ""}${p.status !== "unknown" ? ` · ${RX_STATUS_LABEL[p.status]}` : ""}`);
+    }
+  }
+  const recent = ep.observations.slice(-6).reverse();
+  if (recent.length) {
+    lines.push("", "■ 최근 관찰 기록");
+    for (const ob of recent) lines.push(`- ${atText(ob.observed_at)} ` + [ob.temp_c !== null ? tempText(ob.temp_c) : "", ob.med ? `약 ${ob.med}` : "",
+      ob.condition ? `상태 ${CONDITION_LABEL[ob.condition]}` : "", ob.intake ? INTAKE_LABEL[ob.intake] : "", ob.urine ? `소변 ${URINE_LABEL[ob.urine]}` : "", ob.note]
+      .filter(Boolean).join(", "));
+  }
+  if (ep.note) lines.push("", `메모: ${ep.note}`);
+  return lines.join("\n");
+}
+function openSummary(ep) {
+  $("#sumText").value = doctorSummary(ep);
+  $("#sumMsg").textContent = "";
+  if ($("#dlgDetail").open) $("#dlgDetail").close();
+  $("#dlgSummary").showModal();
+}
+$("#sumCopy").addEventListener("click", async () => {
+  const ta = $("#sumText");
+  try {
+    if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(ta.value);
+    else { ta.focus(); ta.select(); if (!document.execCommand("copy")) throw new Error(); }
+    $("#sumMsg").textContent = "복사했어요. 메신저나 메모에 붙여 넣을 수 있어요.";
+  } catch { ta.focus(); ta.select(); $("#sumMsg").textContent = "자동 복사가 안 돼요. 글자가 선택됐으니 길게 눌러 '복사'해 주세요."; }
+});
+
 /* 증상 경과: 증상마다 생긴 날~사라진 날(또는 회복일·오늘)을 아픈 기간 축 위에 막대로, 병원 방문은 아래 점으로 */
 function renderSymTrack(box, ep) {
   const list = ep.symptoms || [];
@@ -904,10 +1141,10 @@ function renderSymTrack(box, ep) {
     el("div", { class: "sym-head" }, el("span", { class: "hint", text: `병원 방문 (1일째 ${md(ep.started_on)} ~ ${ep.recovered_on ? `${span}일째 ${md(ep.recovered_on)}` : `오늘 ${span}일째`})` })),
     el("div", { class: "sym-bar visits", "aria-hidden": "true" },
       ep.visits.map((v) => el("b", { class: v.kind !== "외래" ? "er" : "", style: `left:${pct(dayDiff(ep.started_on, v.visited_on) + 0.5)}` }))));
-  box.replaceChildren(el("h3", { text: "증상 경과" }),
+  box.replaceChildren(...[el("h3", { text: "증상 경과" }),
     el("p", { class: "hint", text: "증상마다 언제 생기고 언제 사라졌는지 기록해 두면, 다음에 아플 때 비교할 수 있어요." }),
     ...list.map(row), ep.visits.length ? axis : null, err,
-    el("button", { type: "button", class: "secondary small", text: "+ 새로 생긴 증상 추가", onclick: () => openAddSym(ep.id) }));
+    el("button", { type: "button", class: "secondary small", text: "+ 새로 생긴 증상 추가", onclick: () => openAddSym(ep.id) })].filter(Boolean));
 }
 
 /* 아픈 도중 새로 생긴 증상 추가 */
@@ -995,6 +1232,7 @@ function openDetail(id) {
   $("#dWarn").textContent = ep.warning_status ? warnText(ep) : "";
   $("#dFlow").textContent = flowLine(ep);
   renderSymTrack($("#dSymTrack"), ep);
+  renderObs($("#dObs"), ep);
   renderCompare($("#dCompare"), ep);
   $("#dRx").replaceChildren(...(ep.prescriptions.length ? [el("h3", { text: "처방받은 약" }),
     ...ep.prescriptions.map((p) => {
@@ -1036,6 +1274,7 @@ function openDetail(id) {
   if (!$("#dlgDetail").open) $("#dlgDetail").showModal();
 }
 $("#dAddVisit").addEventListener("click", () => openVisit(detailId));
+$("#dSummary").addEventListener("click", () => openSummary(findEp(detailId)));
 $("#dRecover").addEventListener("click", () => openRecover(detailId));
 $("#dEdit").addEventListener("click", () => openEpisode(detailId));
 $("#dDelete").addEventListener("click", async () => {
@@ -1106,9 +1345,30 @@ function drawSettings() {
         } })));
   }));
   $("#newChildColor").value = PALETTE[S.children.length % PALETTE.length];
+  drawHomeMeds();
   $("#setDays").value = S.settings.warn_days;
   $("#setVisits").value = S.settings.warn_visits;
 }
+/* 집에 있는 상비약 */
+async function saveHomeMeds(items, msg) {
+  try { await api("PATCH", "/api/home-meds", { items }); await reload(); drawHomeMeds(); toast(msg); }
+  catch (e) { $("#setErr").textContent = e.message; }
+}
+function drawHomeMeds() {
+  const list = S.home_meds || [];
+  $("#homeMeds").replaceChildren(...(list.length ? list.map((m, i) => el("div", { class: "sym-row" }, el("span", { text: m }),
+    el("button", { type: "button", class: "ghost small", text: "빼기", onclick: () => {
+      const next = list.slice(); next.splice(i, 1); saveHomeMeds(next, "뺐어요");
+    } }))) : [el("p", { class: "hint", text: "등록한 상비약이 없어요." })]));
+}
+$("#homeMedAdd").addEventListener("click", () => {
+  const v = $("#homeMedNew").value.trim();
+  if (!v) { $("#setErr").textContent = "상비약 이름을 입력하세요"; return; }
+  $("#homeMedNew").value = ""; $("#setErr").textContent = "";
+  saveHomeMeds([...(S.home_meds || []), v], "추가했어요");
+});
+$("#homeMedNew").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("#homeMedAdd").click(); } });
+
 $("#btnLogout").addEventListener("click", () => {
   const f = el("form", { method: "post", action: "/logout" });
   document.body.append(f); f.submit();
