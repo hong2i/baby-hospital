@@ -65,7 +65,7 @@ PHOTO_SEM_WAIT = 5
 _tl = threading.local()  # 요청 스레드별: 커밋 뒤 지울 파일 / 실패 시 지울 파일
 PHOTO_GET_RX = re.compile(r"^/api/photos/(\d+)$")
 PHOTO_NAME_RX = re.compile(r"^[0-9a-f]{32}\.(jpg|png|webp)$")
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 COOKIE = "bh_session"
 SESSION_RENEW_SEC = 86400  # 만료 연장·쿠키 재발급은 하루에 한 번만 (요청마다 DB 쓰기 방지)
 LOGIN_MAX_FAILS = 5
@@ -267,7 +267,17 @@ def _migrate_v3(conn):
 
 
 MIGRATE_V3 = [_migrate_v3]
-MIGRATIONS = [MIGRATE_V1, MIGRATE_V2, MIGRATE_V3]  # MIGRATIONS[n] 이 user_version n -> n+1
+
+
+def _migrate_v4(conn):
+    """증상별 추적관찰: 생긴 날(added_on, NULL = 처음부터 = 첫 증상일)과 사라진 날(resolved_on, NULL = 계속
+    또는 아픔 회복일까지)."""
+    _add_column(conn, "episode_symptoms", "added_on", "TEXT")
+    _add_column(conn, "episode_symptoms", "resolved_on", "TEXT")
+
+
+MIGRATE_V4 = [_migrate_v4]
+MIGRATIONS = [MIGRATE_V1, MIGRATE_V2, MIGRATE_V3, MIGRATE_V4]  # MIGRATIONS[n] 이 user_version n -> n+1
 # 항목은 SQL 문자열 또는 conn 을 받는 함수
 
 
@@ -555,10 +565,15 @@ def child_summary(eps, symptom_names):
 
     def sym_row(sid, arr):
         g = _gaps(arr)
+        spans = [sy for e in arr for sy in e.get("symptoms", []) if sy["id"] == sid and not sy.get("ongoing", True)]
         return {"symptom_id": sid, "name": symptom_names.get(sid, "?"), "episodes": len(arr),
                 "finished": sum(1 for e in arr if not e["ongoing"]),
                 "avg_visits": avg([e["visit_count"] for e in arr if not e["ongoing"]]),
-                "avg_gap_days": avg([x["days"] for x in g]), "gap_count": len(g)}
+                "avg_gap_days": avg([x["days"] for x in g]), "gap_count": len(g),
+                # 증상 자체가 이어진 일수 (끝난 증상만: 사라진 날 또는 아픔 회복일까지)
+                "avg_symptom_days": avg([sy["days"] for sy in spans]), "symptom_count": len(spans),
+                # 아픔 도중에 새로 생긴 횟수 (처음부터 있던 경우 제외)
+                "added_later": sum(1 for e in arr for sy in e.get("symptoms", []) if sy["id"] == sid and sy["added_on"])}
     return {
         "episode_count": len(eps),
         "ongoing_count": len(eps) - len(done),
@@ -571,6 +586,18 @@ def child_summary(eps, symptom_names):
                        "count": len(gaps)},
         "monthly_visits": [{"month": m, "count": n} for m, n in sorted(monthly.items())],
     }
+
+
+def symptom_span(ep, sy, today_d):
+    """증상 하나의 추적 값을 채운다: from(시작일), to(끝난 날 또는 None), days(양끝 포함), ongoing, start_day(아픔 N일째에 생김).
+    끝난 날 = 사라진 날 → 없으면 아픔 회복일 → 둘 다 없으면 진행 중(오늘까지 셈)."""
+    start = sy["added_on"] or ep["started_on"]
+    end = sy["resolved_on"] or ep["recovered_on"]
+    sy["from"], sy["to"], sy["ongoing"] = start, end, end is None
+    last = date.fromisoformat(end) if end else today_d
+    sy["days"] = max((last - date.fromisoformat(start)).days + 1, 1)
+    sy["start_day"] = (date.fromisoformat(start) - date.fromisoformat(ep["started_on"])).days + 1
+    return sy
 
 
 def compare_previous(eps):
@@ -631,9 +658,13 @@ def load_episodes(conn, today_d, settings):
     eps = {}
     for r in conn.execute("SELECT id, child_id, started_on, recovered_on, note FROM episodes"):
         eps[r["id"]] = {**dict(r), "symptom_ids": [], "visits": []}
-    for r in conn.execute("SELECT episode_id, symptom_type_id FROM episode_symptoms ORDER BY symptom_type_id"):
+    for ep in eps.values():
+        ep["symptoms"] = []  # [{id, added_on}] added_on 이 None 이면 처음부터 있던 증상
+    for r in conn.execute("SELECT episode_id, symptom_type_id, added_on, resolved_on FROM episode_symptoms "
+                          "ORDER BY added_on IS NOT NULL, added_on, symptom_type_id"):
         if r[0] in eps:
             eps[r[0]]["symptom_ids"].append(r[1])
+            eps[r[0]]["symptoms"].append({"id": r[1], "added_on": r[2], "resolved_on": r[3]})
     vis = {}
     for r in conn.execute(
             "SELECT id, episode_id, visited_on, hospital, kind, diagnosis, cost, note, "
@@ -649,6 +680,8 @@ def load_episodes(conn, today_d, settings):
         vs = ep["visits"]
         ep["ongoing"] = ep["recovered_on"] is None
         ep["days_sick"] = days_sick(ep["started_on"], ep["recovered_on"], today_d)
+        for sy in ep["symptoms"]:
+            symptom_span(ep, sy, today_d)
         ep["visit_count"] = len(vs)
         ep["hospital_flow"] = hospital_flow(vs)
         ep["warning_status"] = improvement_status(ep, vs, today_d, settings["warn_days"], settings["warn_visits"])
@@ -811,9 +844,77 @@ def h_symptom_update(conn, body, sid):
 
 
 def _set_symptoms(conn, eid, ids):
+    """증상 목록을 통째로 바꾼다. 남는 증상은 '언제부터' 날짜를 그대로 두고, 새로 들어온 증상은 처음부터(NULL)."""
+    kept = {r[0]: (r[1], r[2]) for r in conn.execute(
+        "SELECT symptom_type_id, added_on, resolved_on FROM episode_symptoms WHERE episode_id = ?", (eid,))}
     conn.execute("DELETE FROM episode_symptoms WHERE episode_id = ?", (eid,))
-    conn.executemany("INSERT INTO episode_symptoms(episode_id, symptom_type_id) VALUES (?, ?)",
-                     [(eid, s) for s in ids])
+    conn.executemany("INSERT INTO episode_symptoms(episode_id, symptom_type_id, added_on, resolved_on) "
+                     "VALUES (?, ?, ?, ?)", [(eid, s, *kept.get(s, (None, None))) for s in ids])
+
+
+def _symptom_id_for(conn, body):
+    """symptom_id(기존) 또는 name(없으면 만들고, 숨긴 증상이면 다시 보이게) → 증상 id."""
+    if body.get("symptom_id") is not None:
+        sid = body["symptom_id"]
+        if isinstance(sid, bool) or not isinstance(sid, int) or not conn.execute(
+                "SELECT 1 FROM symptom_types WHERE id = ?", (sid,)).fetchone():
+            raise ApiError(400, "없는 증상이에요. 목록에서 다시 골라 주세요")
+        return sid
+    name = v_text(body.get("name"), "증상 이름", 20, required=True)
+    row = conn.execute("SELECT id, active FROM symptom_types WHERE name = ?", (name,)).fetchone()
+    if row:
+        if not row["active"]:
+            conn.execute("UPDATE symptom_types SET active = 1 WHERE id = ?", (row["id"],))
+        return row["id"]
+    sort = conn.execute("SELECT COALESCE(MAX(sort), -1) + 1 FROM symptom_types").fetchone()[0]
+    return conn.execute("INSERT INTO symptom_types(name, sort) VALUES (?, ?)", (name, sort)).lastrowid
+
+
+def h_episode_symptom_add(conn, body, eid):
+    """아픈 도중 새로 생긴 증상을 '언제부터'와 함께 추가한다. body: {symptom_id | name, added_on(기본 오늘)}"""
+    ep = get_episode(conn, eid)
+    sid = _symptom_id_for(conn, body)
+    added = v_date(body.get("added_on"), "생긴 날짜", required=False) or today().isoformat()
+    if added < ep["started_on"]:
+        raise ApiError(400, f"첫 증상일은 {_md(ep['started_on'])}이에요. 그날 이후 날짜를 골라 주세요")
+    if ep["recovered_on"] and added > ep["recovered_on"]:
+        raise ApiError(400, f"{_md(ep['recovered_on'])}에 회복으로 기록돼 있어요. 회복일까지의 날짜를 골라 주세요")
+    if added > today().isoformat():
+        raise ApiError(400, "앞으로의 날짜는 고를 수 없어요")
+    if conn.execute("SELECT 1 FROM episode_symptoms WHERE episode_id = ? AND symptom_type_id = ?",
+                    (eid, sid)).fetchone():
+        raise ApiError(409, "이미 이 아픔에 있는 증상이에요")
+    # 첫 증상일과 같은 날이면 '처음부터'로 저장 (통계·표시를 단순하게)
+    conn.execute("INSERT INTO episode_symptoms(episode_id, symptom_type_id, added_on) VALUES (?, ?, ?)",
+                 (eid, sid, None if added == ep["started_on"] else added))
+    return 201, {"episode_id": eid, "symptom_id": sid, "added_on": None if added == ep["started_on"] else added}
+
+
+def h_episode_symptom_update(conn, body, eid, sid):
+    """증상 하나의 생긴 날 / 사라진 날을 고친다. body: {added_on?, resolved_on?} (null = 처음부터 / 계속)."""
+    ep = get_episode(conn, eid)
+    row = conn.execute("SELECT added_on, resolved_on FROM episode_symptoms WHERE episode_id = ? AND symptom_type_id = ?",
+                       (eid, sid)).fetchone()
+    if row is None:
+        raise ApiError(404, "이 아픔에 없는 증상이에요")
+    added = v_date(body["added_on"], "생긴 날짜", required=False) if "added_on" in body else row["added_on"]
+    resolved = v_date(body["resolved_on"], "사라진 날짜", required=False) if "resolved_on" in body else row["resolved_on"]
+    if added == ep["started_on"]:
+        added = None
+    start = added or ep["started_on"]
+    t = today().isoformat()
+    if start < ep["started_on"]:
+        raise ApiError(400, f"첫 증상일은 {_md(ep['started_on'])}이에요. 그날 이후 날짜를 골라 주세요")
+    for label, d in (("생긴 날짜", added), ("사라진 날짜", resolved)):
+        if d and d > t:
+            raise ApiError(400, f"{label}: 앞으로의 날짜는 고를 수 없어요")
+        if d and ep["recovered_on"] and d > ep["recovered_on"]:
+            raise ApiError(400, f"{label}: {_md(ep['recovered_on'])}에 회복으로 기록돼 있어요. 회복일까지의 날짜를 골라 주세요")
+    if resolved and resolved < start:
+        raise ApiError(400, f"사라진 날짜는 생긴 날짜({_md(start)}) 이후여야 해요")
+    conn.execute("UPDATE episode_symptoms SET added_on = ?, resolved_on = ? WHERE episode_id = ? AND symptom_type_id = ?",
+                 (added, resolved, eid, sid))
+    return 200, {"episode_id": eid, "symptom_id": sid, "added_on": added, "resolved_on": resolved}
 
 
 def _defer_unlink(filenames):
@@ -854,6 +955,14 @@ def h_episode_update(conn, body, eid):
         raise ApiError(400, f"{first}에 방문 기록이 있어요. 첫 증상 날짜는 그 이전이어야 해요")
     if "recovered_on" in body and recovered and last and recovered < last:  # 같은 날은 허용
         raise ApiError(400, f"{_md(last)}에 방문 기록이 있어요. 회복일은 그 이후여야 해요")
+    sym_last = conn.execute("SELECT MAX(MAX(COALESCE(added_on, '')), MAX(COALESCE(resolved_on, ''))) "
+                            "FROM episode_symptoms WHERE episode_id = ?", (eid,)).fetchone()[0]
+    if "recovered_on" in body and recovered and sym_last and recovered < sym_last:
+        raise ApiError(400, f"{_md(sym_last)}에 증상 기록이 있어요. 회복일은 그 이후여야 해요")
+    sym_first = conn.execute("SELECT MIN(added_on) FROM episode_symptoms WHERE episode_id = ? AND added_on IS NOT NULL",
+                             (eid,)).fetchone()[0]
+    if "started_on" in body and sym_first and sym_first < started:
+        raise ApiError(400, f"{_md(sym_first)}에 새로 생긴 증상이 있어요. 첫 증상 날짜는 그 이전이어야 해요")
     note = v_text(body["note"], "메모", 500) if "note" in body else ep["note"]
     conn.execute("UPDATE episodes SET started_on = ?, recovered_on = ?, note = ? WHERE id = ?",
                  (started, recovered, note, eid))
@@ -1443,6 +1552,8 @@ ROUTES = [
     ("POST", re.compile(r"^/api/payments/(\d+)/link$"), h_payment_link),
     ("POST", re.compile(r"^/api/payments/(\d+)/ignore$"), h_payment_ignore),
     ("PATCH", re.compile(r"^/api/prescriptions/(\d+)$"), h_prescription_update),
+    ("POST", re.compile(r"^/api/episodes/(\d+)/symptoms$"), h_episode_symptom_add),
+    ("PATCH", re.compile(r"^/api/episodes/(\d+)/symptoms/(\d+)$"), h_episode_symptom_update),
     ("POST", re.compile(r"^/api/medicines/parse$"), h_medicines_parse),
 ]
 # request_id 를 받으면 같은 요청을 두 번 저장하지 않는 '새로 만들기' 요청들

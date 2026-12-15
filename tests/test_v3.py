@@ -27,7 +27,7 @@ class MigrationV3Test(Base):
         self.make_v2_db()
         server.init_db()
         with self.db() as c:
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], server.SCHEMA_VERSION)
             r = dict(c.execute("SELECT * FROM prescriptions WHERE id = 7").fetchone())
             self.assertEqual((r["name"], r["days"], r["effect"], r["visit_id"]), ("코푸시럽", 3, "worked", 1))
             self.assertEqual((r["dose"], r["per_day"], r["timing"], r["status"], r["status_on"]),

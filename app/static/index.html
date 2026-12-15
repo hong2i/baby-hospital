@@ -36,16 +36,21 @@
 
   <section id="meds" hidden></section>
 
+  <section id="recent" hidden></section>
+
   <section>
     <div class="sec-head">
       <h2>요약</h2>
-      <select id="period" aria-label="기간">
-        <option value="year">올해</option>
-        <option value="12m">최근 12개월</option>
-        <option value="all">전체</option>
-      </select>
+      <div class="sec-tools">
+        <select id="period" aria-label="기간">
+          <option value="year">올해</option>
+          <option value="12m">최근 12개월</option>
+          <option value="all">전체</option>
+        </select>
+        <button type="button" id="statsToggle" class="ghost small" aria-controls="statsBody" aria-expanded="true">접기</button>
+      </div>
     </div>
-    <div id="stats"></div>
+    <div id="statsBody"><div id="stats"></div></div>
   </section>
 
   <section>
@@ -148,6 +153,28 @@
   </form>
 </dialog>
 
+<!-- 아픈 도중 새로 생긴 증상 -->
+<dialog id="dlgAddSym">
+  <form id="fAddSym" novalidate>
+    <h2>새로 생긴 증상 추가</h2>
+    <p id="asSub" class="sub"></p>
+    <label>어떤 증상이 새로 생겼나요? (여러 개 고를 수 있어요)</label>
+    <div id="asChips" class="chips"></div>
+    <div class="inline">
+      <input id="asNew" maxlength="20" placeholder="목록에 없으면 새 증상 (예: 눈곱)" aria-label="새 증상 이름">
+      <button type="button" id="asNewBtn" class="secondary">만들기</button>
+    </div>
+    <label for="asDate">언제부터?</label>
+    <input type="date" id="asDate">
+    <p class="hint">처음부터 있던 증상과 구분해서 기록돼요. 사라지면 상세 화면 '증상 경과'에서 '이 증상은 사라졌어요'를 눌러 주세요.</p>
+    <p class="err" id="asErr" role="alert"></p>
+    <div class="actions">
+      <button type="button" class="secondary" data-close>취소</button>
+      <button type="submit" class="primary" id="asSave">추가</button>
+    </div>
+  </form>
+</dialog>
+
 <!-- 다 나았어요 -->
 <dialog id="dlgRecover">
   <form id="fRecover" novalidate>
@@ -170,6 +197,7 @@
     <p id="dSub" class="sub"></p>
     <p id="dWarn" class="warn-line" hidden></p>
     <div id="dFlow" class="flow"></div>
+    <div id="dSymTrack"></div>
     <div id="dCompare"></div>
     <div id="dRx"></div>
     <h3>방문 기록</h3>
