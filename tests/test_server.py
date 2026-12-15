@@ -33,8 +33,9 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         d = Path(self.tmp.name)
-        self._saved = {k: getattr(server, k) for k in ("DATA_DIR", "DB_PATH", "PHOTO_DIR", "APP_PASSWORD", "INGEST_TOKEN")}
+        self._saved = {k: getattr(server, k) for k in ("DATA_DIR", "DB_PATH", "PHOTO_DIR", "BACKUP_DIR", "APP_PASSWORD", "INGEST_TOKEN")}
         server.DATA_DIR, server.DB_PATH, server.PHOTO_DIR = d, d / "babycare.db", d / "photos"
+        server.BACKUP_DIR = d / "backups"
         server.APP_PASSWORD, server.INGEST_TOKEN = "pw", "tok"
 
     def tearDown(self):

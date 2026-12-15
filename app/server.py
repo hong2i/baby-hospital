@@ -4,7 +4,8 @@
 
 - Python 3.10+ 표준 라이브러리만 사용 (pip 설치 불필요 → python:3.12-slim 이미지 그대로 실행)
 - 저장소: SQLite (WAL), DATA_DIR/babycare.db
-- 자동 백업: 6시간마다 DATA_DIR/backups/babycare-YYYY-MM-DD.db (하루 1개 유지, BACKUP_KEEP_DAYS일 보관)
+- 자동 백업: 6시간마다 BACKUP_DIR(기본 DATA_DIR/backups)/babycare-YYYY-MM-DD-HHMM.db (오늘·어제는 전부, 그 전은 하루 1개,
+  BACKUP_KEEP_DAYS일 보관) + 사진은 BACKUP_DIR/photos/ 에 증분 복사 (지워진 사진은 photos/deleted/ 로 옮겨 보관)
 - 선택적 인증: APP_PASSWORD 설정 시 로그인 페이지(/login) + 세션 쿠키 (사용자명 APP_USER, 기본 family).
   curl 용으로 Authorization: Basic 도 받지만 브라우저 인증 창(WWW-Authenticate)은 절대 보내지 않는다
 """
@@ -37,7 +38,20 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "./data")).resolve()
 PORT = int(os.environ.get("PORT", "8000"))
 APP_USER = os.environ.get("APP_USER", "family")
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
-BACKUP_KEEP_DAYS = int(os.environ.get("BACKUP_KEEP_DAYS", "30"))
+BACKUP_DIR = Path(os.environ.get("BACKUP_DIR") or DATA_DIR / "backups").resolve()
+def parse_keep_days(raw) -> int:
+    """BACKUP_KEEP_DAYS: 1 이상의 정수만 받는다. 아니면 30 으로 두고 경고 (기동은 계속)."""
+    try:
+        n = int(raw)
+        if n >= 1:
+            return n
+    except (TypeError, ValueError):
+        pass
+    logging.getLogger("babycare").warning("BACKUP_KEEP_DAYS 값이 올바르지 않아 30일로 둡니다 (1 이상의 정수여야 함)")
+    return 30
+
+
+BACKUP_KEEP_DAYS = parse_keep_days(os.environ.get("BACKUP_KEEP_DAYS", "30"))
 BACKUP_INTERVAL_SEC = int(os.environ.get("BACKUP_INTERVAL_SEC", str(6 * 3600)))
 INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
 SESSION_DAYS = int(os.environ.get("SESSION_DAYS", "180"))
@@ -51,8 +65,12 @@ MD_RX = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?![\d/])")
 TIME_RX = re.compile(r"^\d{1,2}:\d{2}$")
 
 
+def now_local() -> datetime:
+    return datetime.now(LOCAL_TZ)
+
+
 def today() -> date:
-    return datetime.now(LOCAL_TZ).date()
+    return now_local().date()
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DB_PATH = DATA_DIR / "babycare.db"
@@ -65,7 +83,7 @@ PHOTO_SEM_WAIT = 5
 _tl = threading.local()  # 요청 스레드별: 커밋 뒤 지울 파일 / 실패 시 지울 파일
 PHOTO_GET_RX = re.compile(r"^/api/photos/(\d+)$")
 PHOTO_NAME_RX = re.compile(r"^[0-9a-f]{32}\.(jpg|png|webp)$")
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 COOKIE = "bh_session"
 SESSION_RENEW_SEC = 86400  # 만료 연장·쿠키 재발급은 하루에 한 번만 (요청마다 DB 쓰기 방지)
 LOGIN_MAX_FAILS = 5
@@ -306,7 +324,22 @@ def _migrate_v5(conn):
 
 
 MIGRATE_V5 = [_migrate_v5]
-MIGRATIONS = [MIGRATE_V1, MIGRATE_V2, MIGRATE_V3, MIGRATE_V4, MIGRATE_V5]  # MIGRATIONS[n] 이 user_version n -> n+1
+def _migrate_v6(conn):
+    """예약 진료 (추가만, 기존 표는 그대로). 아픔이 지워져도 예약은 남고 episode_id 만 NULL 이 된다."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS appointments (
+        id INTEGER PRIMARY KEY,
+        child_id INTEGER NOT NULL REFERENCES children(id),
+        episode_id INTEGER REFERENCES episodes(id) ON DELETE SET NULL,
+        on_date TEXT NOT NULL,
+        at_time TEXT,
+        hospital TEXT NOT NULL DEFAULT '',
+        memo TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')))""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_appointments_child ON appointments(child_id, on_date)")
+
+
+MIGRATE_V6 = [_migrate_v6]
+MIGRATIONS = [MIGRATE_V1, MIGRATE_V2, MIGRATE_V3, MIGRATE_V4, MIGRATE_V5, MIGRATE_V6]  # MIGRATIONS[n] 이 user_version n -> n+1
 # 항목은 SQL 문자열 또는 conn 을 받는 함수
 
 
@@ -319,10 +352,9 @@ def migrate(conn) -> None:
         conn.executescript(SCHEMA)  # IF NOT EXISTS: v0 테이블 보장 (옛 DB 에서는 변화 없음)
     backup_path = None
     if any(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("episodes", "visits", "payments")):
-        bdir = DATA_DIR / "backups"
-        bdir.mkdir(exist_ok=True)
-        stamp = datetime.now(LOCAL_TZ).strftime("%Y%m%d-%H%M%S")
-        backup_path = bdir / f"babycare-premigrate-{stamp}.db"
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = now_local().strftime("%Y%m%d-%H%M%S")
+        backup_path = BACKUP_DIR / f"babycare-premigrate-{stamp}.db"
         backup_to(backup_path)
     # 테이블 재생성 중 FK 가 끊기지 않도록 (SQLite 공식 절차): FK 끄기 → 트랜잭션 → 검사 → 커밋
     conn.execute("PRAGMA foreign_keys = OFF")
@@ -374,20 +406,80 @@ def backup_to(target: Path) -> None:
     os.replace(tmp, target)
 
 
+BACKUP_DB_RX = re.compile(r"^babycare-(\d{4}-\d{2}-\d{2})(?:-(\d{4}))?\.db$")  # 지우는 대상은 이 두 형식뿐
+
+
 def backup_once() -> Path:
-    bdir = DATA_DIR / "backups"
-    bdir.mkdir(exist_ok=True)
-    target = bdir / f"babycare-{today().isoformat()}.db"
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    target = BACKUP_DIR / f"babycare-{now_local():%Y-%m-%d-%H%M}.db"
     backup_to(target)
-    cutoff = today() - timedelta(days=BACKUP_KEEP_DAYS)
-    for f in bdir.glob("babycare-*.db"):
+    prune_db_backups()
+    return target
+
+
+def prune_db_backups() -> None:
+    """오늘·어제는 전부, 그 전 날짜는 그날 마지막 1개, BACKUP_KEEP_DAYS 보다 오래된 날짜는 삭제.
+    BACKUP_DB_RX 에 안 맞는 파일(premigrate, .tmp 등)은 건드리지 않는다. 시각 없는 옛 형식은 그날 가장 이른 파일로 본다."""
+    t = today()
+    by_day = {}
+    for f in BACKUP_DIR.iterdir():
+        m = BACKUP_DB_RX.match(f.name)
+        if not m:
+            continue
         try:
-            d = date.fromisoformat(f.stem.removeprefix("babycare-"))
+            d = date.fromisoformat(m[1])
         except ValueError:
             continue
-        if d < cutoff:
+        by_day.setdefault(d, []).append((m[2] or "0000", f))
+    for d, files in by_day.items():
+        if d < t - timedelta(days=BACKUP_KEEP_DAYS):
+            drop = files
+        elif d < t - timedelta(days=1):
+            drop = sorted(files, key=lambda x: (x[0], x[1].name))[:-1]
+        else:
+            continue
+        for _, f in drop:
             f.unlink(missing_ok=True)
-    return target
+
+
+def backup_photos() -> None:
+    """DATA_DIR/photos → BACKUP_DIR/photos 증분 복사. 원본에서 사라진 사진은 deleted/ 로 옮겨 KEEP_DAYS 보관.
+    사진은 무작위 이름으로 한 번 쓰고 수정하지 않으므로(h_photo_upload) 이름이 있으면 복사를 건너뛴다."""
+    if not PHOTO_DIR.is_dir():
+        return  # 원본이 없으면(마운트 문제 등) 아무것도 옮기지 않는다
+    dst = BACKUP_DIR / "photos"
+    gone = dst / "deleted"
+    gone.mkdir(parents=True, exist_ok=True)
+    live = {p.name for p in PHOTO_DIR.iterdir() if PHOTO_NAME_RX.match(p.name)}
+    failed = 0
+    for n in sorted(live):
+        if (dst / n).exists():
+            continue
+        tmp = dst / (n + ".tmp")
+        try:
+            shutil.copy2(PHOTO_DIR / n, tmp)
+            os.replace(tmp, dst / n)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            failed += 1
+            log.warning("photo backup copy failed: %s", n)
+    try:  # DB 에 아직 있는 사진은 원본이 안 보여도 옮기지 않는다 (폴더가 비었거나 마운트가 잘못된 경우 대비)
+        with closing(sqlite3.connect(DB_PATH.as_uri() + "?mode=ro", uri=True, timeout=10)) as c:
+            referenced = {r[0] for r in c.execute("SELECT filename FROM photos")}
+    except sqlite3.Error:
+        referenced = None
+        log.warning("photo backup: DB 조회 실패 - 이번 회차는 deleted/ 이동을 건너뜁니다")
+    if referenced is not None:
+        for p in dst.iterdir():
+            if PHOTO_NAME_RX.match(p.name) and p.name not in live and p.name not in referenced:
+                os.replace(p, gone / p.name)
+                os.utime(gone / p.name)  # 보관 기간은 옮긴 시각부터 센다
+    cutoff = time.time() - BACKUP_KEEP_DAYS * 86400
+    for p in gone.iterdir():
+        if PHOTO_NAME_RX.match(p.name) and p.stat().st_mtime < cutoff:
+            p.unlink(missing_ok=True)
+    if failed:
+        raise OSError(f"{failed} photo(s) failed to copy")
 
 
 def backup_loop(stop: threading.Event) -> None:
@@ -396,6 +488,10 @@ def backup_loop(stop: threading.Event) -> None:
             log.info("backup written: %s", backup_once())
         except Exception:
             log.exception("backup failed")
+        try:
+            backup_photos()
+        except Exception:
+            log.exception("photo backup failed")
         stop.wait(BACKUP_INTERVAL_SEC)
 
 
@@ -809,6 +905,7 @@ def h_state(conn, body):
         p["suggestion"] = payment_suggestions(conn, p["paid_on"], children)
         pending.append(p)
     return 200, {"symptoms": symptoms, "children": children, "settings": settings, "episodes": eps,
+                 "appointments": upcoming_appointments(conn, today_d),
                  "home_meds": get_home_meds(conn), "recent_obs_meds": recent_obs_meds(conn),
                  "hospitals": hospitals, "pending_payments": pending, "server_today": today_d.isoformat(),
                  "ingest_enabled": bool(INGEST_TOKEN)}
@@ -1725,6 +1822,128 @@ def export_csv(conn) -> bytes:
     return ("\ufeff" + buf.getvalue()).encode("utf-8")  # BOM: 엑셀 한글 깨짐 방지
 
 
+# ---------------------------------------------------------------- 예약 진료 + .ics
+APPT_COLS = ("child_id", "episode_id", "on_date", "at_time", "hospital", "memo")
+HHMM_RX = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+APPT_MIN = 60  # .ics 기본 길이(분)
+
+
+def v_time(val, label):
+    if val is None or val == "":
+        return None
+    m = HHMM_RX.match(val.strip()) if isinstance(val, str) else None
+    if not m and isinstance(val, str) and TIME_RX.match(val.strip()):  # 9:30 → 09:30
+        h, mi = val.strip().split(":")
+        m = HHMM_RX.match(f"{int(h):02d}:{mi}")
+    if not m:
+        raise ApiError(400, f"{label}: 시간 형식이 올바르지 않아요 (예: 14:30)")
+    return m.group(0)
+
+
+def _appt_fields(conn, body, current=None):
+    cur = dict(current) if current else {}
+
+    def pick(k):
+        return body[k] if k in body else cur.get(k)
+    cid = v_child_id(conn, pick("child_id"))
+    eid = pick("episode_id")
+    if eid in (None, ""):
+        eid = None
+    else:
+        if isinstance(eid, bool) or not isinstance(eid, int):
+            raise ApiError(400, "아픔을 다시 골라 주세요")
+        ep = get_episode(conn, eid)
+        if ep["child_id"] != cid:
+            raise ApiError(400, "그 아이의 아픔이 아니에요")
+    return {"child_id": cid, "episode_id": eid,
+            "on_date": v_date(pick("on_date"), "예약 날짜"),
+            "at_time": v_time(pick("at_time"), "예약 시간"),
+            "hospital": v_text(pick("hospital"), "병원", 50),
+            "memo": v_text(pick("memo"), "메모", 200)}
+
+
+def _get_appt(conn, aid):
+    row = conn.execute("SELECT * FROM appointments WHERE id = ?", (aid,)).fetchone()
+    if row is None:
+        raise ApiError(404, "해당 예약을 찾을 수 없어요")
+    return row
+
+
+def upcoming_appointments(conn, today_d):
+    """오늘 포함 앞으로의 예약 (보관 처리한 아이 제외). 지난 예약은 데이터만 남고 목록에선 빠진다."""
+    return [dict(r) for r in conn.execute(
+        "SELECT a.id, a.child_id, a.episode_id, a.on_date, a.at_time, a.hospital, a.memo FROM appointments a "
+        "JOIN children c ON c.id = a.child_id WHERE c.archived = 0 AND a.on_date >= ? "
+        "ORDER BY a.on_date, a.at_time IS NULL, a.at_time, a.id LIMIT 50", (today_d.isoformat(),))]
+
+
+def h_appointment_create(conn, body):
+    f = _appt_fields(conn, body)
+    aid = conn.execute(f"INSERT INTO appointments({', '.join(APPT_COLS)}) VALUES ({', '.join('?' * len(APPT_COLS))})",
+                       tuple(f[c] for c in APPT_COLS)).lastrowid
+    return 201, {"id": aid, **f}
+
+
+def h_appointment_update(conn, body, aid):
+    row = _get_appt(conn, aid)
+    f = _appt_fields(conn, body, row)
+    conn.execute(f"UPDATE appointments SET {', '.join(c + ' = ?' for c in APPT_COLS)} WHERE id = ?",
+                 (*(f[c] for c in APPT_COLS), aid))
+    return 200, {"id": aid, **f}
+
+
+def h_appointment_delete(conn, body, aid):
+    _get_appt(conn, aid)
+    conn.execute("DELETE FROM appointments WHERE id = ?", (aid,))
+    return 200, {"deleted": aid}
+
+
+def _ics_text(val: str) -> str:
+    """RFC 5545 TEXT 이스케이프: \\ ; , 줄바꿈. 그 밖의 제어문자는 뺀다."""
+    val = val.replace("\r\n", "\n").replace("\r", "\n")
+    val = "".join(ch for ch in val if ch == "\n" or ch >= " " and ch != "\x7f")
+    return val.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+
+
+def _ics_fold(line: str) -> str:
+    """75옥텟 줄접기. UTF-8 글자 중간에서 자르지 않는다 (이어지는 줄은 공백 1옥텟으로 시작)."""
+    out, cur, size, limit = [], "", 0, 75
+    for ch in line:
+        n = len(ch.encode("utf-8"))
+        if size + n > limit:
+            out.append(cur)
+            cur, size, limit = " ", 1, 75
+        cur += ch
+        size += n
+    out.append(cur)
+    return "\r\n".join(out)
+
+
+def build_ics(appt, child_name: str, now_utc: datetime) -> bytes:
+    """예약 1건 → .ics. 병원 이름·아이 이름만 담고 증상·진단·약·메모는 넣지 않는다 (캘린더 앱에 남으므로)."""
+    d = date.fromisoformat(appt["on_date"])
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//baby-hospital//appointment//KO", "CALSCALE:GREGORIAN",
+             "BEGIN:VEVENT", f"UID:appt-{appt['id']}@baby-hospital", f"DTSTAMP:{now_utc:%Y%m%dT%H%M%SZ}"]
+    if appt["at_time"]:
+        hh, mm = appt["at_time"].split(":")
+        start = datetime(d.year, d.month, d.day, int(hh), int(mm), tzinfo=LOCAL_TZ).astimezone(timezone.utc)
+        end = start + timedelta(minutes=APPT_MIN)
+        lines += [f"DTSTART:{start:%Y%m%dT%H%M%SZ}", f"DTEND:{end:%Y%m%dT%H%M%SZ}"]
+        trigger = "-PT2H"  # 2시간 전
+    else:
+        lines += [f"DTSTART;VALUE=DATE:{d:%Y%m%d}", f"DTEND;VALUE=DATE:{d + timedelta(days=1):%Y%m%d}"]
+        trigger = "-PT4H"  # 종일 시작(0시) 4시간 전 = 전날 오후 8시
+    lines.append("SUMMARY:" + _ics_text(f"병원 예약({child_name})"))
+    if appt["hospital"]:
+        lines.append("LOCATION:" + _ics_text(appt["hospital"]))
+    lines += ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:" + _ics_text("병원 예약"), f"TRIGGER:{trigger}", "END:VALARM",
+              "END:VEVENT", "END:VCALENDAR"]
+    return ("\r\n".join(_ics_fold(ln) for ln in lines) + "\r\n").encode("utf-8")
+
+
+APPT_ICS_RX = re.compile(r"^/api/appointments/(\d+)\.ics$")
+
+
 ROUTES = [
     ("GET", re.compile(r"^/api/state$"), h_state),
     ("GET", re.compile(r"^/api/settings$"), h_settings_get),
@@ -1754,11 +1973,15 @@ ROUTES = [
     ("POST", re.compile(r"^/api/episodes/(\d+)/observations$"), h_observation_create),
     ("PATCH", re.compile(r"^/api/observations/(\d+)$"), h_observation_update),
     ("DELETE", re.compile(r"^/api/observations/(\d+)$"), h_observation_delete),
+    ("POST", re.compile(r"^/api/appointments$"), h_appointment_create),
+    ("PATCH", re.compile(r"^/api/appointments/(\d+)$"), h_appointment_update),
+    ("DELETE", re.compile(r"^/api/appointments/(\d+)$"), h_appointment_delete),
     ("PATCH", re.compile(r"^/api/home-meds$"), h_home_meds_update),
     ("POST", re.compile(r"^/api/medicines/parse$"), h_medicines_parse),
 ]
 # request_id 를 받으면 같은 요청을 두 번 저장하지 않는 '새로 만들기' 요청들
-IDEMPOTENT = {h_child_create, h_episode_create, h_visit_create, h_visit_copy, h_observation_create}
+IDEMPOTENT = {h_child_create, h_episode_create, h_visit_create, h_visit_copy, h_observation_create,
+              h_appointment_create}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -2130,6 +2353,18 @@ class Handler(BaseHTTPRequestHandler):
                 fname = f"babycare-observations-{today().isoformat()}.csv"
                 return self._send(200, data, "text/csv; charset=utf-8",
                                   {"Content-Disposition": f'attachment; filename="{fname}"'})
+
+            am = APPT_ICS_RX.match(path)
+            if am:
+                if self.command not in ("GET", "HEAD"):
+                    raise ApiError(405, "허용되지 않는 요청이에요")
+                aid = int(am.group(1))
+                with closing(connect()) as conn:
+                    row = _get_appt(conn, aid)
+                    child = conn.execute("SELECT name FROM children WHERE id = ?", (row["child_id"],)).fetchone()
+                data = build_ics(row, child["name"] if child else "", datetime.now(timezone.utc))
+                return self._send(200, data, "text/calendar; charset=utf-8",
+                                  {"Content-Disposition": f'attachment; filename="appointment-{aid}.ics"'})
 
             pm = PHOTO_GET_RX.match(path)
             if pm and self.command == "GET":

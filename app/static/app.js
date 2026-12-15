@@ -165,11 +165,70 @@ function render() {
   renderWarnings();
   renderPayments();
   renderOngoing();
+  renderAppts();
   renderMeds();
   renderRecent();
   renderStats();
   renderTimeline();
 }
+
+/* ---------- 예약 진료 ---------- */
+const WEEKDAY = ["일", "월", "화", "수", "목", "금", "토"];
+const apptWhen = (a) => `${a.on_date === todayStr() ? "오늘 " : ""}${md(a.on_date)}(${WEEKDAY[toDate(a.on_date).getDay()]}) ${a.at_time || "시간 미정"}`;
+function renderAppts() {
+  const box = $("#appts"), c = curSel();
+  const list = (S.appointments || []).filter((a) => a.on_date >= todayStr() && (c === "all" || a.child_id === c));
+  box.hidden = !list.length;
+  if (!list.length) { box.replaceChildren(); return; }
+  box.replaceChildren(el("h2", { text: "다가오는 예약" }), el("div", { class: "ecmp" }, list.map((a) =>
+    el("div", { class: "appt-row" },
+      el("div", { class: "appt-info" },
+        el("div", {}, el("b", { text: apptWhen(a) })),
+        el("div", { class: "hint", style: "margin:0" }, showChildTag() ? childTag(a.child_id, true) : null, a.hospital || "병원 미정")),
+      el("div", { class: "appt-btns" },
+        el("a", { class: "btn-link", href: `/api/appointments/${a.id}.ics`, text: "캘린더에 추가" }),
+        el("button", { type: "button", class: "secondary small", text: "수정", onclick: () => openAppt(a) }),
+        el("button", { type: "button", class: "danger small", text: "삭제", onclick: async () => {
+          if (!confirm(`${apptWhen(a)} 예약을 지울까요?`)) return;
+          try { await api("DELETE", `/api/appointments/${a.id}`); toast("지웠어요"); await reload(); }
+          catch (e) { toast(e.message, true); }
+        } }))))));
+}
+let apptCtx = null;
+function openAppt(a = null) {
+  const act = activeChildren();
+  const cur = curSel();
+  apptCtx = { id: a ? a.id : null, rid: newRid() };
+  $("#apTitle").textContent = a ? "예약 수정" : "예약 추가";
+  $("#apChild").replaceChildren(...(a ? S.children : act).map((c) => el("option", { value: c.id, text: c.name })));
+  $("#apChild").value = String(a ? a.child_id : cur !== "all" ? cur : (act[0] || {}).id);
+  $("#apChild").disabled = !!a;
+  $("#apChildBox").hidden = act.length <= 1;
+  $("#hospitalList").replaceChildren(...S.hospitals.map((h) => el("option", { value: h })));
+  $("#apDate").value = a ? a.on_date : "";
+  $("#apTime").value = a && a.at_time ? a.at_time : "";
+  $("#apHospital").value = a ? a.hospital : "";
+  $("#apMemo").value = a ? a.memo : "";
+  $("#apErr").textContent = "";
+  $("#dlgAppt").showModal();
+}
+$("#btnNewAppt").addEventListener("click", () => openAppt());
+$("#fAppt").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const err = $("#apErr"), btn = $("#apSave");
+  const body = { on_date: $("#apDate").value, at_time: $("#apTime").value || null,
+    hospital: $("#apHospital").value.trim(), memo: $("#apMemo").value.trim() };
+  if (!body.on_date) { err.textContent = "날짜를 입력하세요"; return; }
+  btn.disabled = true;
+  try {
+    if (apptCtx.id) await api("PATCH", `/api/appointments/${apptCtx.id}`, body);
+    else await api("POST", "/api/appointments", { ...body, child_id: +$("#apChild").value, request_id: apptCtx.rid });
+    $("#dlgAppt").close();
+    toast("예약을 저장했어요");
+    await reload();
+  } catch (e) { err.textContent = e.message; }
+  finally { btn.disabled = false; }
+});
 
 function renderWarnings() {
   const box = $("#warnings");
@@ -737,7 +796,7 @@ function openVisit(episodeId, visit = null) {
     reason: visit ? visit.switch_reason : null, switchOn: false,
     rx: visit ? visit.prescriptions.map((p) => ({ ...rxBlank(), ...p, days: p.days === null ? "" : String(p.days),
       per_day: p.per_day === null ? "" : String(p.per_day) })) : [],
-    rid: newRid(),
+    rid: newRid(), apptRid: newRid(),
     photoIds: visit ? visit.photo_ids.slice() : [], pending: [], defaultHospital: "",
   };
   $("#vTitle").textContent = visit ? "방문 기록 수정" : "병원 다녀왔어요";
@@ -756,6 +815,7 @@ function openVisit(episodeId, visit = null) {
   $("#vNote").value = visit ? visit.note : "";
   $("#vSwitchNote").value = visit ? visit.switch_note : "";
   $("#vMore").open = !!(visit && (visit.cost !== null || visit.note));
+  $("#vNextDate").value = ""; $("#vNextTime").value = ""; $("#vNextHospital").value = ""; $("#vNext").open = false;
   $("#vErr").textContent = "";
   $("#vRxText").value = ""; $("#vRxPaste").open = false; drawRxFound(null);
   drawStatus(); drawRx(); drawVisitPhotos(); updateSwitch();
@@ -812,6 +872,9 @@ $("#fVisit").addEventListener("submit", async (ev) => {
   if (ep && moved && ep.recovered_on && body.visited_on > ep.recovered_on) {
     err.textContent = `${md(ep.recovered_on)}에 회복으로 기록돼 있어요. 방문 날짜는 회복일 이전이어야 해요`; return;
   }
+  const next = { on_date: $("#vNextDate").value, at_time: $("#vNextTime").value || null, hospital: $("#vNextHospital").value.trim() };
+  if (!next.on_date && next.at_time) { $("#vNext").open = true; err.textContent = "다음 예약 날짜를 입력하세요"; return; }
+  if (next.on_date && next.on_date < body.visited_on) { $("#vNext").open = true; err.textContent = "다음 예약 날짜가 방문 날짜보다 빨라요"; return; }
   const btn = $("#vSave");
   btn.disabled = true;
   try {
@@ -826,9 +889,17 @@ $("#fVisit").addEventListener("submit", async (ev) => {
     for (const p of visitCtx.pending) {
       try { await uploadPhoto(vid, p.blob); } catch (e) { failed++; lastErr = e.message; }
     }
+    let apptErr = "";
+    if (next.on_date) { // 방문 저장이 끝난 뒤 예약 생성. 실패해도 방문은 유지
+      try {
+        await api("POST", "/api/appointments", { child_id: ep.child_id, episode_id: body.episode_id, on_date: next.on_date,
+          at_time: next.at_time, hospital: next.hospital || body.hospital, request_id: visitCtx.apptRid });
+      } catch (e) { apptErr = e.message; }
+    }
     $("#dlgVisit").close();
     await reload();
-    if (failed) toast(`방문은 저장했지만 사진 ${failed}장을 올리지 못했어요 (${lastErr}). 수정에서 다시 올려 주세요`, true);
+    if (apptErr) toast(`방문은 저장했지만 다음 예약은 저장하지 못했어요 (${apptErr}). '+ 예약 추가'로 다시 넣어 주세요`, true);
+    else if (failed) toast(`방문은 저장했지만 사진 ${failed}장을 올리지 못했어요 (${lastErr}). 수정에서 다시 올려 주세요`, true);
     else toast(msg);
   } catch (e) { err.textContent = e.message; }
   finally { btn.disabled = false; }

@@ -32,7 +32,9 @@
   </section>
 
   <section id="ongoing"></section>
+  <section id="appts" hidden></section>
   <button id="btnNewEpisode" class="secondary wide" type="button">+ 새로 아프기 시작</button>
+  <button id="btnNewAppt" class="secondary wide appt-add" type="button">+ 예약 추가</button>
 
   <section id="meds" hidden></section>
 
@@ -145,10 +147,43 @@
       <label for="vNote">메모</label>
       <input id="vNote" maxlength="500" placeholder="해열제, 항생제 3일분">
     </details>
+    <details id="vNext">
+      <summary>다음 예약 (선택)</summary>
+      <div class="two-col">
+        <div><label for="vNextDate">날짜</label><input type="date" id="vNextDate"></div>
+        <div><label for="vNextTime">시간 <span class="muted">(선택)</span></label><input type="time" id="vNextTime"></div>
+      </div>
+      <label for="vNextHospital">병원 <span class="muted">(비우면 이번 병원)</span></label>
+      <input id="vNextHospital" list="hospitalList" maxlength="50" autocomplete="off" aria-label="다음 예약 병원">
+    </details>
     <p class="err" id="vErr" role="alert"></p>
     <div class="actions">
       <button type="button" class="secondary" data-close>취소</button>
       <button type="submit" class="primary" id="vSave">저장</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 예약 진료 추가 / 수정 -->
+<dialog id="dlgAppt">
+  <form id="fAppt" novalidate>
+    <h2 id="apTitle">예약 추가</h2>
+    <div id="apChildBox">
+      <label for="apChild">아이</label>
+      <select id="apChild"></select>
+    </div>
+    <div class="two-col">
+      <div><label for="apDate">날짜</label><input type="date" id="apDate"></div>
+      <div><label for="apTime">시간 <span class="muted">(선택)</span></label><input type="time" id="apTime"></div>
+    </div>
+    <label for="apHospital">병원 <span class="muted">(선택)</span></label>
+    <input id="apHospital" list="hospitalList" maxlength="50" autocomplete="off">
+    <label for="apMemo">메모 <span class="muted">(선택 · 캘린더에는 들어가지 않아요)</span></label>
+    <input id="apMemo" maxlength="200">
+    <p class="err" id="apErr" role="alert"></p>
+    <div class="actions">
+      <button type="button" class="secondary" data-close>취소</button>
+      <button type="submit" class="primary" id="apSave">저장</button>
     </div>
   </form>
 </dialog>

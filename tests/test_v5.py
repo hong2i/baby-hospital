@@ -26,7 +26,7 @@ class MigrationV5Test(Base):
             c.commit()
         server.init_db()
         with self.db() as c:
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], server.SCHEMA_VERSION)
             self.assertEqual(c.execute("SELECT COUNT(*) FROM observations").fetchone()[0], 0)
             self.assertEqual(c.execute("SELECT COUNT(*) FROM episode_symptoms").fetchone()[0], 1)
         self.assertEqual(len(list((server.DATA_DIR / "backups").glob("babycare-premigrate-*.db"))), 1)
